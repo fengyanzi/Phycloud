@@ -28,3 +28,10 @@ PhyCloud 已将原有分散的 `cloudsim_v5/`、`street3d/` 与历史 `cloudatla
 
 - 引入真实地形高程（DEM）驱动河谷雾与地形背风波定位，替代当前纯程序化河道/山谷先验。
 - 针对遥感去云基准集，使用真实 Sentinel-2 / Landsat 云掩膜统计分布对各云型的 `tau` 分位数与云块尺寸谱做定量标定。
+
+### v7.0 — 立体起伏、云缘微结构、重力波重构与多层气象扩展（2026-12-14）
+1. **重构重力波状云（`waves`）与新增地形背风波（`lee_waves`）**：引入非线性非对称波峰、跨波云枕与随波峰起伏的三维云顶高度；`lee_waves` 实现弯曲杏仁状荚状波列。
+2. **立体梯度均匀薄雾（`uniform_mist`、`radiation_fog`）**：扩展 `uniform_mist` 至 0–260 m，采用双尺度贴地指数衰减（近地消光约为顶部 31×，贴地透明度更低）+ 空间起伏逆温顶 + 3D 高度相位涡旋；新增 `radiation_fog` 贴地辐射雾。
+3. **7 类层积云家族与三维穹顶起伏**：新增 `stratocumulus_lenticularis`、`stratocumulus_castellanus`、`stratocumulus_cumulogenitus`；全系列层积云改为空间变化 3D 云顶 `top(x, y)` 与起伏底面 `bot(x, y)`，打破完全等厚度伪影；`street3d/build.py` 新增 `_sculpt_stratocumulus` 专用三维形态雕刻器。
+4. **边缘微结构雕刻与三维光影增强**：`transport.py` 扩展至 4 倍频亚网格涡旋 + 边缘选择性干空气夹卷雕刻，并升级暖日光直射与冷天光漫射双分量着色，显著提升立体感与云缘自然度。
+5. **物理多层配方扩展与 `street3d` 多步长采样修复**：单层扩展至 32 类（新增 `altostratus`、`cirrocumulus` 等），多层配方扩展至 22 组；修复 `street3d/build.py` 中含 1.75× 粗网格冰云/霾层时的跨尺度世界坐标采样对齐。

@@ -8,7 +8,7 @@ from .weather import Weather
 from .transport import display, linear, transfer, sigmas
 
 __all__ = ["synthesize", "simulate", "iter_tiles", "Scene", "CLOUD_TYPES", "MIXED_RECIPES"]
-__version__ = "5.0.0"
+__version__ = "8.5.0"
 
 
 def _device(device):

@@ -1,4 +1,4 @@
-"""Build an offline 3D multi-type cloud volume viewer from CloudSim v5/v6."""
+"""Build an offline 3D multi-type cloud volume viewer from CloudSim v5/v7."""
 from __future__ import annotations
 import argparse
 import base64
@@ -20,7 +20,9 @@ from cloudsim_v5.config import (
     GROUND_KINDS,
     ICE_KINDS,
     PROFILES,
+    STRATOCUMULUS_KINDS,
     TYPE_LABELS,
+    WAVE_KINDS,
     profiles,
 )
 from cloudsim_v5.weather import Weather, volume
@@ -106,7 +108,7 @@ def _domain_for_layers(layer_list, nz_default=40):
     high = max(p.base + p.depth for p in layer_list)
     depth = max(80.0, high - low)
     if len(layer_list) == 1 and layer_list[0].kind in GROUND_FOG_KINDS:
-        depth = max(depth, 160.0)
+        depth = max(depth, 180.0)
         return 0.0, depth, min(nz_default, 32)
     nz_use = max(nz_default, 48) if (len(layer_list) > 1 and depth > 1000.0) else nz_default
     return float(low), float(depth), nz_use
@@ -126,35 +128,25 @@ def _sculpt_convective(
     spacing=SPACING,
     tall_turret=False,
 ):
-    """Sculpt realistic 3D convective cloud morphology directly into float32 beta.
-
-    Key improvements over v5 street3d:
-    1. Two-scale support separates shallow flat humilis/fractus (reach ~0.16-0.38)
-       from mature multi-lobe towers (reach ~0.65-0.98), eliminating vertical columns.
-    2. Flat-but-undulating LCL cloud base keeps mature cloud bottoms cohesive.
-    3. Height-dependent inward turret tapering + 3D billow entrainment carves
-       cauliflower domes and flank clefts directly into the unquantized beta field.
-    """
+    """Sculpt realistic 3D convective cloud morphology directly into float32 beta."""
     lx, ly, dz = nx * ds, ny * ds, depth / nz
     field = torch.empty_like(raw)
     tau2d = raw.sum(0) * dz
-    # Two-scale horizontal support: core thermal (~160 m) vs broad cluster (~480 m).
     k_core = max(3, int(round(160.0 / ds)) | 1)
     k_broad = max(5, int(round(480.0 / ds)) | 1)
     sup_core = F.avg_pool2d(tau2d[None, None], k_core, 1, k_core // 2)[0, 0]
     sup_broad = F.avg_pool2d(tau2d[None, None], k_broad, 1, k_broad // 2)[0, 0]
-    # Small isolated thermals stay genuinely shallow; mature clusters grow tall domes.
     cluster_factor = 1.0 - torch.exp(-sup_broad / (2.8 if tall_turret else 3.4))
     core_factor = 1.0 - torch.exp(-sup_core / (1.8 if tall_turret else 2.2))
     base_reach = 0.20 if tall_turret else 0.16
-    reach = (base_reach + 0.55 * cluster_factor + 0.25 * core_factor * cluster_factor).clamp(base_reach, 0.99 if tall_turret else 0.98)
-    # Local core-to-margin ratio drives inward tapering of upper cloud turrets.
+    reach = (base_reach + 0.55 * cluster_factor + 0.25 * core_factor * cluster_factor).clamp(
+        base_reach, 0.99 if tall_turret else 0.98
+    )
     core_ratio = (sup_core / (sup_broad + 0.35)).clamp(0.0, 1.5)
 
     z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
     x = torch.arange(nx, device=device)[None, None, :] * ds
     f = z / depth
-    # Smooth mesoscale LCL base height (macroscopically flat with gentle +/-14 m undulation).
     z_lcl_base = 0.075 * depth
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
@@ -170,7 +162,6 @@ def _sculpt_convective(
         lcl_wave = eddies(x, y, z[:1], 950.0, seed + 590, device, lx, ly, depth)[0]
         z_lcl = z_lcl_base + 14.0 * torch.tanh(lcl_wave * 0.7)
 
-        # Downwind shear tilt + optional decoupled cross-wind roll shift.
         xx = x - 96.0 * f + (8.0 + 38.0 * f) * q + 22.0 * r + 10.0 * fine
         roll_disp = (
             roll_shift_amp * torch.sin(2.0 * math.pi * y / spacing) * torch.sin(math.pi * f)
@@ -179,32 +170,33 @@ def _sculpt_convective(
         )
         yy = y + roll_disp + (12.0 + 34.0 * f) * noise(120.0, 3) + 18.0 * noise(62.0, 4) + 9.0 * noise(29.0, 5)
 
-        # Normalized height within each cloud's own vertical reach (0 at LCL, 1 at local turret top).
         local_depth = (r_slice * depth).clamp_min(0.14 * depth)
         h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
-        # Map into source volume height with dome-shaped billow undulation at the top.
         dome_scale = 1.18 if tall_turret else 1.0
-        dome_warp = dome_scale * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * (48.0 * noise(118.0, 6) + 22.0 * noise(56.0, 7) + 10.0 * fine)
+        dome_warp = (
+            dome_scale
+            * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0))
+            * (48.0 * noise(118.0, 6) + 22.0 * noise(56.0, 7) + 10.0 * fine)
+        )
         zz = z_lcl + h_norm * (0.92 * depth) + dome_warp
 
         coord = torch.stack(
-            [xx * (2.0 / max(ds, lx - ds)) - 1.0, yy * (2.0 / max(ds, ly - ds)) - 1.0, (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0],
+            [
+                xx * (2.0 / max(ds, lx - ds)) - 1.0,
+                yy * (2.0 / max(ds, ly - ds)) - 1.0,
+                (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0,
+            ],
             dim=-1,
         )
         work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
 
-        # Soft domain boundary taper.
         edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
         fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
         taper = fade.square() * (3.0 - 2.0 * fade)
 
-        # Crisp, flat LCL base transition + smooth rounded turret cap.
         base_gate = torch.sigmoid((z - z_lcl) / 14.0)
         cap_gate = torch.sigmoid((1.04 - h_norm + 0.14 * q + 0.08 * r) * 6.5)
 
-        # Height-dependent inward turret tapering + 3D dry-air entrainment clefts.
-        # Erodes upper flanks faster than warm cores, producing cauliflower domes
-        # instead of vertical pillars even with GLSL uDetail disabled.
         flank_exposure = (1.18 - 0.55 * cr_slice).clamp(0.35, 1.25)
         upper_weight = h_norm.clamp(0.0, 1.25).pow(1.55)
         entrainment = (
@@ -218,6 +210,92 @@ def _sculpt_convective(
     return field
 
 
+def _sculpt_stratocumulus(raw, *, nx, ny, nz, ds, depth, seed, device, kind="stratocumulus"):
+    """Sculpt 3D domed relief and wispy/ragged margins into stratocumulus float32 beta.
+
+    Eliminates flat uniform-thickness sheets by coupling two-scale horizontal thickness
+    support to spatially varying 3D billow domes, gentle LCL base undulation, and
+    flank-selective dry-air entrainment carving.
+    """
+    lx, ly, dz = nx * ds, ny * ds, depth / nz
+    field = torch.empty_like(raw)
+    tau2d = raw.sum(0) * dz
+    k_core = max(3, int(round(190.0 / ds)) | 1)
+    k_broad = max(5, int(round(560.0 / ds)) | 1)
+    sup_core = F.avg_pool2d(tau2d[None, None], k_core, 1, k_core // 2)[0, 0]
+    sup_broad = F.avg_pool2d(tau2d[None, None], k_broad, 1, k_broad // 2)[0, 0]
+
+    is_cast = kind == "stratocumulus_castellanus"
+    is_lent = kind == "stratocumulus_lenticularis"
+    core_f = 1.0 - torch.exp(-sup_core / (2.4 if is_cast else 3.2))
+    broad_f = 1.0 - torch.exp(-sup_broad / (3.4 if is_cast else 4.2))
+    # Variable 3D vertical reach (0.24..0.96) breaks equal-thickness slabs
+    reach = (0.22 + 0.34 * broad_f + (0.42 if is_cast else 0.36) * core_f).clamp(0.22, 0.97)
+    flank = (1.15 - 0.50 * (sup_core / (sup_broad + 0.40)).clamp(0.0, 1.4)).clamp(0.35, 1.25)
+
+    z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
+    x = torch.arange(nx, device=device)[None, None, :] * ds
+    f = z / depth
+    z_lcl_base = 0.09 * depth
+    amp_xy = 0.30 if is_lent else (0.58 if is_cast else 0.48)
+    for row in range(0, ny, 72):
+        y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
+        r_slice = reach[row : row + y.shape[1]]
+        fl_slice = flank[row : row + y.shape[1]]
+
+        def noise(length, i):
+            return eddies(x, y, z, length, seed + 520 + i, device, lx, ly, depth)
+
+        q = noise(170.0, 0)
+        r = noise(80.0, 1)
+        fine = noise(34.0, 2)
+        lcl_w = eddies(x, y, z[:1], 1100.0, seed + 595, device, lx, ly, depth)[0]
+        z_lcl = z_lcl_base + 16.0 * torch.tanh(lcl_w * 0.65)
+
+        xx = x - 46.0 * f + amp_xy * ((10.0 + 30.0 * f) * q + 18.0 * r + 8.0 * fine)
+        yy = y + amp_xy * ((10.0 + 28.0 * f) * noise(150.0, 3) + 16.0 * noise(70.0, 4) + 7.0 * noise(30.0, 5))
+
+        local_depth = (r_slice * depth).clamp_min(0.18 * depth)
+        h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
+        dome_amp = 0.85 if is_lent else (1.15 if is_cast else 1.0)
+        dome_warp = dome_amp * (0.16 + 0.84 * h_norm.clamp(0.0, 1.0)) * (36.0 * noise(130.0, 6) + 18.0 * r + 8.0 * fine)
+        zz = z_lcl + h_norm * (0.90 * depth) + dome_warp
+
+        coord = torch.stack(
+            [
+                xx * (2.0 / max(ds, lx - ds)) - 1.0,
+                yy * (2.0 / max(ds, ly - ds)) - 1.0,
+                (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0,
+            ],
+            dim=-1,
+        )
+        work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
+
+        edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
+        fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
+        taper = fade.square() * (3.0 - 2.0 * fade)
+
+        base_gate = torch.sigmoid((z - z_lcl) / 16.0)
+        cap_gate = torch.sigmoid((1.03 - h_norm + 0.14 * q + 0.08 * r) * 6.0)
+
+        # Edge-selective entrainment carves ragged tendrils & billow clefts
+        ent_scale = 0.45 if is_lent else 1.0
+        upper_w = h_norm.clamp(0.0, 1.25).pow(1.4)
+        entrainment = (
+            ent_scale
+            * (
+                0.0008
+                + upper_w * fl_slice * (0.0058 + 0.0032 * q + 0.0028 * r + 0.0024 * fine)
+                + 0.0014 * (r + fine).clamp_min(0.0)
+            )
+        ).clamp_min(0.0)
+        billow_gain = torch.exp((0.10 if is_lent else 0.15) * r + (0.12 if is_lent else 0.19) * fine - 0.03)
+        field[:, row : row + work.shape[1]] = (
+            (work - entrainment).clamp_min(0.0) * taper * base_gate * cap_gate * billow_gain
+        )
+    return field
+
+
 def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False, kind=""):
     """3D shear/turbulence refinement for stratiform, wave, cirrus, and ground fog layers."""
     lx, ly, dz = nx * ds, ny * ds, depth / nz
@@ -227,20 +305,18 @@ def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False
     f = z / depth
 
     is_uniform = kind in ("uniform_mist", "haze")
-    is_wave = kind == "waves"
+    is_wave = kind in WAVE_KINDS
     is_ice = kind in ICE_KINDS
     if is_uniform:
-        amp_xy, z_warp, dil_base, shear_x = 0.18, 0.05, 0.0, 14.0
+        amp_xy, z_warp, dil_base, shear_x = 0.16, 0.06, 0.0, 12.0
     elif is_wave:
-        amp_xy, z_warp, dil_base, shear_x = 0.32, 0.07, 0.0004, 38.0
-    elif kind in ("stratocumulus", "stratocumulus_sheet", "stratocumulus_rolls", "broken_stratocumulus"):
-        amp_xy, z_warp, dil_base, shear_x = 0.38, 0.09, 0.0006, 42.0
+        amp_xy, z_warp, dil_base, shear_x = 0.36, 0.11, 0.00045, 42.0
     elif is_ice:
         amp_xy, z_warp, dil_base, shear_x = 0.55, 0.10, 0.0003, 96.0
     elif is_ground:
-        amp_xy, z_warp, dil_base, shear_x = 0.35, 0.08, 0.0004, 24.0
+        amp_xy, z_warp, dil_base, shear_x = 0.32, 0.08, 0.00035, 22.0
     else:
-        amp_xy, z_warp, dil_base, shear_x = 0.70, 0.13, 0.0009, 60.0
+        amp_xy, z_warp, dil_base, shear_x = 0.68, 0.13, 0.00085, 60.0
 
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
@@ -253,21 +329,27 @@ def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False
         fine = noise(34.0, 2)
         xx = x - shear_x * f + amp_xy * (26.0 * q + 14.0 * r)
         yy = y + amp_xy * (24.0 * noise(140.0, 3) + 12.0 * noise(68.0, 4))
-        zz = z + z_warp * depth * (0.6 * q + 0.4 * r)
+        # Preserve ground contact for uniform_mist/ground fog by scaling z_warp with altitude f
+        z_warp_eff = z_warp * (f.clamp(0.0, 1.0) if is_ground else 1.0)
+        zz = z + z_warp_eff * depth * (0.6 * q + 0.4 * r)
         coord = torch.stack(
-            [xx * (2.0 / max(ds, lx - ds)) - 1.0, yy * (2.0 / max(ds, ly - ds)) - 1.0, (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0],
+            [
+                xx * (2.0 / max(ds, lx - ds)) - 1.0,
+                yy * (2.0 / max(ds, ly - ds)) - 1.0,
+                (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0,
+            ],
             dim=-1,
         )
         work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
         edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
-        fade_span = 160.0 if is_uniform else 310.0
-        fade = ((edge - (12.0 if is_uniform else 24.0)) / fade_span).clamp(0.0, 1.0)
+        fade_span = 140.0 if is_uniform else 310.0
+        fade = ((edge - (10.0 if is_uniform else 24.0)) / fade_span).clamp(0.0, 1.0)
         taper = fade.square() * (3.0 - 2.0 * fade)
         top = ((depth - z) / max(24.0, 0.14 * depth)).clamp(0.0, 1.0)
         base_g = 1.0 if is_ground else (z / max(20.0, 0.10 * depth)).clamp(0.0, 1.0)
         dil = dil_base * (1.0 + 0.5 * r + 0.4 * fine).clamp_min(0.0)
-        gain_r = 0.05 if is_uniform else (0.08 if is_ground else 0.13)
-        gain_f = 0.06 if is_uniform else (0.10 if is_ground else 0.15)
+        gain_r = 0.05 if is_uniform else (0.08 if is_ground else 0.14)
+        gain_f = 0.05 if is_uniform else (0.10 if is_ground else 0.16)
         field[:, row : row + work.shape[1]] = (work - dil).clamp_min(0.0) * taper * top * base_g * torch.exp(
             gain_r * r + gain_f * fine - 0.02
         )
@@ -337,12 +419,25 @@ def _generate_once(
         if idx == 0:
             primary_p = p
 
-        # Compute each layer on its native vertical slice count then map into unified [base, base+depth].
+        # Compute each layer on its native vertical slice count then sample onto the exact world grid
+        # (handles coarser 1.75*ds layers like cirrus/cirrostratus/anvil/haze cleanly without shape mismatch).
         raw_layer = torch.empty((nz_use, ny, nx), device=device)
+        xg = torch.arange(nx, device=device, dtype=torch.float32) * ds
         for row in range(0, ny, 96):
             h = min(96, ny - row)
             vol = volume(weather, p, (0.0, row * ds, (nx - 1) * ds, (row + h - 1) * ds))
-            raw_layer[:, row : row + h] = vol.beta[:, 2 : 2 + h, 2 : 2 + nx]
+            if abs(vol.ds - ds) < 1e-6 and vol.beta.shape[1] >= 2 + h and vol.beta.shape[2] >= 2 + nx:
+                raw_layer[:, row : row + h] = vol.beta[:, 2 : 2 + h, 2 : 2 + nx]
+            else:
+                yg = (torch.arange(h, device=device, dtype=torch.float32) + row) * ds
+                yy_s, xx_s = torch.meshgrid(yg, xg, indexing="ij")
+                vh, vw = vol.beta.shape[-2:]
+                gx = (xx_s - vol.left) * (2.0 / max(1e-6, vol.ds * (vw - 1))) - 1.0
+                gy = (yy_s - vol.top) * (2.0 / max(1e-6, vol.ds * (vh - 1))) - 1.0
+                grid_xy = torch.stack((gx, gy), dim=-1)[None]
+                raw_layer[:, row : row + h] = F.grid_sample(
+                    vol.beta[None], grid_xy, mode="bilinear", align_corners=True, padding_mode="border"
+                )[0]
 
         if p.kind in CONVECTIVE_KINDS:
             sculpted = _sculpt_convective(
@@ -357,6 +452,18 @@ def _generate_once(
                 roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
                 spacing=SPACING,
                 tall_turret=p.kind == "congestus",
+            )
+        elif p.kind in STRATOCUMULUS_KINDS:
+            sculpted = _sculpt_stratocumulus(
+                raw_layer,
+                nx=nx,
+                ny=ny,
+                nz=nz_use,
+                ds=ds,
+                depth=p.depth if len(layer_list) > 1 else depth,
+                seed=seed + 131 * idx,
+                device=device,
+                kind=p.kind,
             )
         else:
             sculpted = _sculpt_general(
@@ -375,7 +482,6 @@ def _generate_once(
         if len(layer_list) == 1:
             combined = sculpted
         else:
-            # Resample layer [p.base, p.base + p.depth] onto unified [base, base + depth].
             z_world = base + (torch.arange(nz_use, device=device) + 0.5) * dz
             z_norm = (z_world - p.base) / p.depth
             in_layer = (z_norm >= 0.0) & (z_norm <= 1.0)
@@ -410,7 +516,6 @@ def generate(
     eff_roll_amp = (1.0 if roll else 0.0) if roll_amp is None else float(roll_amp)
     bias_offset = 0.0
     if target_fraction is not None:
-        # Lightweight 5-step bisection on moisture bias to match target tau > 0.5 coverage.
         lo, hi = -1.6, 1.6
         for _ in range(5):
             mid = 0.5 * (lo + hi)
@@ -479,7 +584,7 @@ def describe(
     tint = (
         [0.85, 0.91, 0.98]
         if p.kind == "haze"
-        else [0.90, 0.94, 0.98]
+        else [0.91, 0.95, 0.99]
         if p.kind == "uniform_mist"
         else [0.92, 0.95, 0.98]
         if is_fog
@@ -507,7 +612,7 @@ def describe(
         title=title,
         isFog=bool(is_fog),
         tint=tint,
-        defaultVertScale=3.0 if is_fog else 1.0,
+        defaultVertScale=2.5 if is_fog else 1.0,
         fraction=float(np.mean(tau > 0.5)),
         tauMean=float(tau.mean()),
         pitchSpectrum=float(period),
@@ -544,7 +649,6 @@ def _encode_ground(image_path: Path | None, nx: int, ny: int) -> str:
 
 
 def pack(data, meta, dest, ground_image: Path | None = None):
-    # A square-root code allocates more bits to thin wisps.
     quant = np.rint(np.sqrt(np.clip(data / meta["scale"], 0, 1)) * 255).astype(np.uint8)
     meta["tauMae"] = float(
         np.abs((quant.astype(np.float32) ** 2 * (meta["scale"] / 65025) - data).sum(0) * meta["dz"]).mean()

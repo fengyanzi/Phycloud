@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
-from .config import CONVECTIVE_KINDS, GROUND_FOG_KINDS, ICE_KINDS
+from .config import CONVECTIVE_KINDS, GROUND_FOG_KINDS, ICE_KINDS, STRATOCUMULUS_KINDS, WAVE_KINDS
 
 
 class Weather:
@@ -51,9 +51,9 @@ class Weather:
         return r1, d2.sqrt() - r1
 
     def cells(self, u, v, scale, channel):
-        """Voronoi competition only locates moisture convergence, not opacity."""
-        r1, gap = self._cell_distances(u, v, scale, channel)
-        return 1.1 - 1.75 * r1 - 1.22 * torch.exp(-gap * 9.0)
+        """Plump, convex rounded cloud puffs that separate cleanly rather than forming interior grooves."""
+        r1, _ = self._cell_distances(u, v, scale, channel)
+        return 1.95 * torch.exp(-2.45 * r1.square()) - 1.05
 
     def drivers(self, p, x, y):
         """Mesoscale moist sector, thermal convergence, turbulence, wind perturbation."""
@@ -66,10 +66,23 @@ class Weather:
         drift = p.base * 0.14
         broad = n(x - c * drift, y - s * drift, 760 * sc, 0, 1.35)
         broad = 0.78 * broad + 0.47 * n(x, y, 335 * sc, 1, 1.8, 0.24)
-        h = 16 if p.kind not in ("veil", "thin", "cirrus", "cirrostratus", "anvil", "ribbon", "waves") else 44
-        dx = n(x, y, 0.78 * r, h, 1.38) + 0.35 * n(x, y, 0.24 * r, h + 1, 1.0, 0.6)
-        dy = n(x, y, 0.93 * r, h + 2, 1.25) + 0.36 * n(x, y, 0.26 * r, h + 3, 1.0, -0.71)
-        bend = 0.114 if p.kind == "cellular" else 0.196
+        h = (
+            44
+            if p.kind
+            in ("veil", "thin", "cirrus", "cirrocumulus", "cirrostratus", "anvil", "ribbon", "waves", "lee_waves", "altostratus")
+            else 16
+        )
+        dx = (
+            n(x, y, 0.92 * r, h, 1.28)
+            + 0.44 * n(x, y, 0.34 * r, h + 1, 1.05, 0.62)
+            + 0.18 * n(x, y, 0.14 * r, h + 11, 1.0, -0.45)
+        )
+        dy = (
+            n(x, y, 1.04 * r, h + 2, 1.22)
+            + 0.44 * n(x, y, 0.36 * r, h + 3, 1.05, -0.71)
+            + 0.18 * n(x, y, 0.15 * r, h + 12, 1.0, 0.52)
+        )
+        bend = 0.10 if p.kind == "cellular" else 0.13
         X, Y = x + bend * r * dx, y + bend * r * dy
         patch = n(X, Y, 1.7 * r, h + 4, 1.6, p.turn)
         curl = n(X, Y, 0.30 * r, h + 5, 1.3, 0.35)
@@ -109,80 +122,143 @@ class Weather:
             moist = 0.36 * moist + 1.12 * wall + 0.42 * bead - 0.56
             lift = 0.25 * patch + 1.05 * wall + 0.88 * bead - 0.46 + 0.24 * curl
         elif p.kind == "waves":
-            # Realistic Stratocumulus/Altocumulus Undulatus:
-            # Broad, soft, undulating mesoscale cloud swells (~1.4-1.9 km wavelength)
-            # emerging smoothly from a patchy mid-level deck — avoids narrow cotton-rope stripes.
+            # Realistic atmospheric gravity waves (Altocumulus / Stratocumulus Undulatus):
+            # Coherent, gently curving wave trains (~550-750 m wavelength) with asymmetric
+            # nonlinear crests, clear/thin troughs, and nested cross-wave convective pillows.
             u = c * x + s * y
             v = c * y - s * x
-            slow_bend = 0.95 * r * n(x, y, 6.2 * r, 64, 1.25, p.turn) + 0.18 * r * dy
-            wv = v + slow_bend
-            chirp = 1.0 + 0.12 * torch.tanh(n(x, y, 7.5 * r, 65, 1.15, p.turn))
-            wavelength = 3.45 * r * chirp
-            phase = 2.0 * math.pi * (wv / wavelength + 0.12 * torch.sin(u / (8.5 * r) + self.phase[66][0] * 0.05))
-            # Soft broad undulation (gentle sinusoidal thickness swell, not a sharp binary bar)
-            swell = 0.78 * torch.cos(phase) - 0.14 * torch.cos(2.0 * phase)
-            # Broad rounded cloud pillows nested along the swells
-            pillows = self.cells(u / 1.35, v + 0.16 * r * dy, 1.15 * r, 76)
-            sub_soft = n(X, Y, 1.35 * r, 67, 2.2, p.turn + 0.08)
-            # Mesoscale moisture patchiness keeps swells soft and organically bounded
-            deck_env = 0.68 * broad + 0.46 * patch + 0.26 * sub_soft
-            packet = torch.sigmoid(1.15 * deck_env + 0.25)
-            moist = packet * (0.62 * swell + 0.42 * pillows + 0.48 * deck_env + 0.34) - 0.26
-            lift = packet * (0.68 * swell + 0.48 * pillows + 0.24 * sub_soft + 0.14 * curl)
+            meander = 0.62 * r * n(x, y, 5.4 * r, 64, 1.4, p.turn) + 0.16 * r * dy
+            wv = v + meander
+            chirp = 1.0 + 0.15 * torch.tanh(n(x, y, 6.8 * r, 65, 1.2, p.turn))
+            wavelength = 2.15 * r * chirp
+            phase = 2.0 * math.pi * (wv / wavelength + 0.08 * torch.sin(u / (6.5 * r) + self.phase[66][0] * 0.05))
+            # Asymmetric gravity-wave crest: fuller sunlit ridges, cleaner troughs
+            crest = 0.82 * torch.cos(phase) + 0.22 * torch.cos(2.0 * phase - 0.38)
+            # Cross-wave billow nodules breaking along the crests (prevents rigid bars)
+            along_break = n(X, Y, 1.15 * r, 67, 1.85, p.turn + 0.06)
+            pillows = self.cells(u / 1.45 + 0.14 * r * curl, wv, 0.92 * r, 76)
+            sub_billow = self.cells(u / 1.15, wv + 0.10 * r * dx, 0.44 * r, 78)
+            # Organic mesoscale wave-packet envelope
+            env_field = 0.62 * broad + 0.44 * patch + 0.22 * along_break
+            packet = torch.sigmoid(1.35 * env_field + 0.30)
+            moist = packet * (0.86 * crest + 0.36 * pillows + 0.18 * sub_billow + 0.34 * env_field + 0.22) - 0.30
+            lift = packet * (0.98 * crest + 0.48 * pillows + 0.26 * sub_billow + 0.20 * along_break + 0.16 * curl)
+        elif p.kind == "lee_waves":
+            # Orographic lenticular lee waves: curved, almond/lens-shaped stacked crests
+            # with bright sunlit tops, smooth aerodynamic leading edges, and clear sky troughs.
+            u = c * x + s * y
+            v = c * y - s * x
+            arc = 0.85 * r * n(x, y, 4.8 * r, 64, 1.45, p.turn) + 0.12 * r * dy
+            wv = v + arc
+            wavelength = 2.25 * r * (1.0 + 0.14 * torch.tanh(n(x, y, 6.2 * r, 65, 1.25, p.turn)))
+            phase = 2.0 * math.pi * (wv / wavelength + 0.14 * torch.sin(u / (4.2 * r) + self.phase[66][0] * 0.05))
+            # Asymmetric lenticular ridge + along-crest almond lens pinch
+            foil = 0.92 * torch.cos(phase) + 0.26 * torch.cos(2.0 * phase - 0.48)
+            almond = 0.55 + 0.45 * torch.cos(2.0 * math.pi * (u + 0.45 * r * dx) / (4.6 * r))
+            lens_env = torch.sigmoid(1.55 * (0.55 * broad + 0.48 * patch + 0.35 * n(X, Y, 1.6 * r, 67, 2.4, p.turn)) + 0.22)
+            streak = n(X, Y, 0.68 * r, 68, 3.0, p.turn)
+            moist = lens_env * (1.08 * foil * (0.62 + 0.55 * almond) + 0.26 * streak + 0.26) - 0.34
+            lift = lens_env * (1.22 * foil * (0.58 + 0.62 * almond) + 0.30 * streak + 0.14 * curl)
         elif p.kind == "altocumulus":
             # Mid-level mackerel-sky / altocumulus stratiformis: regular cellular globules
             # with weak wave-band alignment and narrow clear fissures between cloudlets.
             u = (c * X + s * Y) / p.aspect
             v = c * Y - s * X
-            globules = self.cells(u + 0.10 * r * curl, v, 0.72 * r, 75)
+            globules = self.cells(u + 0.10 * r * curl, v, 0.74 * r, 75)
             sub_glob = self.cells(u, v + 0.08 * r * dx, 0.38 * r, 78)
-            weak_band = 0.32 * torch.cos(2.0 * math.pi * (v + 0.4 * r * dy) / (2.8 * r))
-            sector = torch.sigmoid(1.15 * broad + 0.55 * patch + 0.25)
-            moist = sector * (0.78 * globules + 0.34 * sub_glob + weak_band + 0.38) - 0.36 + 0.25 * broad
-            lift = sector * (0.92 * globules + 0.44 * sub_glob + 0.28 * weak_band + 0.20 * curl)
+            weak_band = 0.34 * torch.cos(2.0 * math.pi * (v + 0.4 * r * dy) / (2.7 * r))
+            sector = torch.sigmoid(1.15 * broad + 0.55 * patch + 0.22)
+            moist = sector * (0.78 * globules + 0.34 * sub_glob + weak_band + 0.34) - 0.38 + 0.24 * broad
+            lift = sector * (0.94 * globules + 0.46 * sub_glob + 0.30 * weak_band + 0.22 * curl)
+        elif p.kind == "altostratus":
+            # Mid-level undulating altostratus opacus/translucidus veil with broad soft waves.
+            u = c * X + s * Y
+            v = c * Y - s * X
+            swell = 0.42 * torch.cos(2.0 * math.pi * (v + 0.65 * r * dy) / (3.4 * r))
+            sheet = n(X, Y, 2.2 * r, h + 8, 2.0, p.turn)
+            wisp = n(X, Y, 0.85 * r, h + 9, 2.8, p.turn + 0.1)
+            moist = 0.56 * broad + 0.42 * sheet + 0.32 * swell + 0.22 * wisp + 0.22
+            lift = 0.42 * swell + 0.36 * sheet + 0.28 * wisp + 0.16 * curl
         elif p.kind == "stratocumulus":
-            # Large-scale closed-cell stratocumulus (~1.2-2.4 km broad rounded plates with narrow fissures).
+            # Stratocumulus Perlucidus: plump, softly convex cloud pillows separated by
+            # genuine translucent/clear gaps (one smooth dome per puff, no interior ravines).
             u = (c * X + s * Y) / p.aspect
             v = c * Y - s * X
-            _, gap = self._cell_distances(u, v, 2.15 * r, 74)
-            # Closed cells: bright broad interior plates, narrow darker/clear boundaries at small gap.
-            plate = torch.tanh(gap / 0.24) * 1.45 - 0.55
-            billow = self.cells(u + 0.14 * r * curl, v, 0.95 * r, 77)
-            macro = n(x, y, 4.2 * r, h + 8, 1.3, p.turn)
-            soft = n(X, Y, 1.45 * r, h + 9, 1.8, p.turn)
-            moist = 0.62 * macro + 0.42 * broad + 0.68 * plate + 0.28 * billow + 0.22 * soft + 0.16
-            lift = 0.56 * plate + 0.42 * billow + 0.24 * soft + 0.18 * curl
+            r1, _ = self._cell_distances(u + 0.10 * r * dx, v + 0.10 * r * dy, 1.25 * r, 74)
+            pillow = 2.05 * torch.exp(-2.35 * r1.square()) - 1.08
+            sub_puff = self.cells(u + 0.08 * r * curl, v, 0.68 * r, 77)
+            macro = n(x, y, 3.6 * r, h + 8, 1.25, p.turn)
+            soft = n(X, Y, 1.35 * r, h + 9, 1.5, p.turn)
+            moist = 0.44 * macro + 0.30 * broad + 1.05 * pillow + 0.24 * sub_puff + 0.18 * soft
+            lift = 1.02 * pillow + 0.26 * sub_puff + 0.18 * soft + 0.10 * curl
         elif p.kind == "stratocumulus_sheet":
-            # Vast marine/continental stratocumulus opacus sheet (2-4.5 km broad undulating slabs).
+            # Continuous undulating Stratocumulus Opacus deck: broad connected marine sheet
+            # with pronounced 3D billow ridges and translucent thin valleys (never a flat slab).
             u = (c * X + s * Y) / p.aspect
             v = c * Y - s * X
-            macro = n(x, y, 4.6 * r, h + 8, 1.35, p.turn)
-            slab = self.cells(u + 0.12 * r * dx, v, 1.85 * r, 74)
-            sub_slab = self.cells(u, v + 0.12 * r * dy, 0.92 * r, 77)
-            drift = n(X, Y, 1.85 * r, h + 9, 2.1, p.turn)
-            moist = 0.72 * macro + 0.48 * broad + 0.46 * slab + 0.24 * sub_slab + 0.28 * drift + 0.38
-            lift = 0.48 * slab + 0.34 * sub_slab + 0.28 * drift + 0.16 * curl
+            macro = n(x, y, 3.8 * r, h + 8, 1.35, p.turn)
+            slab = self.cells(u + 0.12 * r * dx, v, 1.55 * r, 74)
+            billow = self.cells(u + 0.10 * r * curl, v + 0.10 * r * dy, 0.72 * r, 77)
+            drift = n(X, Y, 1.50 * r, h + 9, 2.0, p.turn)
+            moist = 0.62 * macro + 0.40 * broad + 0.54 * slab + 0.34 * billow + 0.24 * drift + 0.22
+            lift = 0.64 * slab + 0.62 * billow + 0.28 * drift + 0.22 * curl
         elif p.kind == "stratocumulus_rolls":
-            # Broad mesoscale stratocumulus rolls (1.6-2.6 km wavelength, wide rounded slabs, soft breaks).
+            # Stratocumulus Radiatus: meandering broad parallel cloud rolls with clean clear lanes
+            # and rounded 3D cross-roll billows along each roll crest.
             u = c * x + s * y
             v = c * y - s * x
-            bend = 0.85 * r * n(x, y, 5.8 * r, 64, 1.35, p.turn) + 0.16 * r * dy
-            roll_wave = torch.cos(2.0 * math.pi * (v + bend) / (2.75 * r))
-            broad_cell = self.cells((c * X + s * Y) / 1.45, c * Y - s * X, 1.55 * r, 74)
-            macro = n(x, y, 4.5 * r, h + 8, 1.3, p.turn)
-            soft = n(X, Y, 1.35 * r, h + 9, 2.2, p.turn)
-            moist = 0.58 * macro + 0.40 * broad + 0.56 * roll_wave + 0.44 * broad_cell + 0.24 * soft + 0.14
-            lift = 0.58 * roll_wave + 0.52 * broad_cell + 0.26 * soft + 0.18 * curl
+            meander = 0.72 * r * n(x, y, 5.0 * r, 64, 1.35, p.turn) + 0.16 * r * dy
+            roll_phase = 2.0 * math.pi * (v + meander) / (2.35 * r)
+            roll_wave = 0.85 * torch.cos(roll_phase) + 0.18 * torch.cos(2.0 * roll_phase)
+            broad_cell = self.cells((c * X + s * Y) / 1.35, c * Y - s * X, 1.18 * r, 74)
+            sub_cell = self.cells((c * X + s * Y) / 1.15, c * Y - s * X + 0.10 * r * curl, 0.56 * r, 77)
+            macro = n(x, y, 3.8 * r, h + 8, 1.3, p.turn)
+            soft = n(X, Y, 1.20 * r, h + 9, 2.0, p.turn)
+            moist = 0.48 * macro + 0.34 * broad + 0.74 * roll_wave + 0.46 * broad_cell + 0.22 * sub_cell + 0.18 * soft - 0.06
+            lift = 0.78 * roll_wave + 0.66 * broad_cell + 0.38 * sub_cell + 0.22 * soft + 0.20 * curl
         elif p.kind == "broken_stratocumulus":
-            # Large flat-bottomed stratocumulus rafts (1.4-3.2 km across) separated by clear gaps.
+            # Broken Stratocumulus rafts: well-separated multi-scale cloud islands (40-60% cov)
+            # with bright domed interiors, thin translucent rims, and clear ground between rafts.
             u = (c * X + s * Y) / p.aspect
             v = c * Y - s * X
-            macro = n(x, y, 4.2 * r, h + 8, 1.25, p.turn)
-            raft = self.cells(u + 0.10 * r * dx, v, 1.75 * r, 74)
-            lobe = self.cells(u, v + 0.10 * r * curl, 0.82 * r, 77)
-            edge_soft = n(X, Y, 1.30 * r, h + 9, 1.7, p.turn)
-            moist = 0.78 * macro + 0.52 * broad + 0.54 * raft + 0.26 * lobe + 0.22 * edge_soft - 0.08
-            lift = 0.54 * raft + 0.38 * lobe + 0.24 * edge_soft + 0.16 * curl
+            macro = n(x, y, 3.5 * r, h + 8, 1.25, p.turn)
+            raft = self.cells(u + 0.11 * r * dx, v, 1.48 * r, 74)
+            lobe = self.cells(u, v + 0.11 * r * curl, 0.68 * r, 77)
+            sub_lobe = self.cells(u + 0.08 * r * dy, v, 0.34 * r, 79)
+            edge_soft = n(X, Y, 1.15 * r, h + 9, 1.65, p.turn)
+            moist = 0.66 * macro + 0.44 * broad + 0.68 * raft + 0.34 * lobe + 0.18 * sub_lobe + 0.20 * edge_soft - 0.24
+            lift = 0.68 * raft + 0.58 * lobe + 0.34 * sub_lobe + 0.24 * edge_soft + 0.20 * curl
+        elif p.kind == "stratocumulus_lenticularis":
+            # Smooth, sculpted domed stratocumulus pillows with layered contour-like thickness.
+            u = (c * X + s * Y) / p.aspect
+            v = c * Y - s * X
+            r1, gap = self._cell_distances(u, v, 1.72 * r, 74)
+            pillow = torch.exp(-2.1 * r1.square()) * 1.85 - 0.68
+            ripple = 0.32 * torch.cos(2.0 * math.pi * (v + 0.38 * r * dy) / (2.5 * r))
+            macro = n(x, y, 3.6 * r, h + 8, 1.5, p.turn)
+            moist = 0.54 * macro + 0.36 * broad + 0.84 * pillow + 0.30 * ripple - 0.08
+            lift = 0.92 * pillow + 0.40 * ripple + 0.20 * local + 0.12 * curl
+        elif p.kind == "stratocumulus_castellanus":
+            # Stratocumulus deck sprouting tall localized convective turrets (strong 3D relief).
+            u = (c * X + s * Y) / p.aspect
+            v = c * Y - s * X
+            deck = self.cells(u + 0.10 * r * dx, v, 1.55 * r, 74)
+            turret = self.cells(u + 0.13 * r * curl, v, 0.56 * r, 77)
+            cap_bub = self.cells(u, v + 0.10 * r * dy, 0.28 * r, 79)
+            macro = n(x, y, 3.4 * r, h + 8, 1.25, p.turn)
+            moist = 0.58 * macro + 0.42 * broad + 0.60 * deck + 0.46 * turret + 0.22 * cap_bub - 0.14
+            lift = 0.52 * deck + 0.96 * turret + 0.52 * cap_bub + 0.24 * patch + 0.26 * curl
+        elif p.kind == "stratocumulus_cumulogenitus":
+            # Spreading, flattening late-afternoon cumulus shelves merging into irregular Sc decks:
+            # dense lingering convective cores surrounded by ragged, thinning horizontal shelves.
+            u = (c * X + s * Y) / p.aspect
+            v = c * Y - s * X
+            shelf = self.cells(u + 0.14 * r * dx, v, 1.68 * r, 74)
+            core = self.cells(u + 0.10 * r * curl, v, 0.64 * r, 77)
+            shred = n(X, Y, 0.88 * r, h + 9, 2.2, p.turn)
+            macro = n(x, y, 3.2 * r, h + 8, 1.4, p.turn)
+            moist = 0.60 * macro + 0.42 * broad + 0.62 * shelf + 0.36 * core + 0.30 * shred - 0.16
+            lift = 0.44 * shelf + 0.88 * core + 0.32 * shred + 0.22 * curl
         elif p.kind == "congestus":
             # Deep towering cumulus congestus: sparse, intense convective cores with multi-bubble tops.
             u = (c * X + s * Y) / p.aspect
@@ -201,13 +277,21 @@ class Weather:
             moist = 0.62 * moist + 0.78 * band + 0.30 * wisp - 0.16
             lift = 0.42 * band + 0.44 * wisp + 0.28 * curl
         elif p.kind == "uniform_mist":
-            # Relatively uniform, whole-domain gentle ground mist with soft large-scale breathing
-            # and fine translucent airlight texture (no harsh clear-vs-opaque cutouts).
-            gentle = n(x, y, 2200 * sc, 52, 1.3, p.turn)
-            veil = n(X, Y, 1.6 * r, 53, 1.9, p.turn + 0.15)
-            micro = n(X, Y, 0.48 * r, 54, 1.5, p.turn - 0.1)
-            moist = 0.32 * gentle + 0.22 * broad + 0.16 * veil + 0.08 * micro
-            lift = 0.14 * veil + 0.10 * micro + 0.06 * curl
+            # Relatively uniform whole-domain 3D ground mist with gentle mesoscale breathing
+            # and subtle volumetric billows (no harsh clear cutouts or blotchy ripples).
+            gentle = n(x, y, 2600 * sc, 52, 1.25, p.turn)
+            veil = n(X, Y, 1.9 * r, 53, 1.6, p.turn + 0.15)
+            micro = n(X, Y, 0.58 * r, 54, 1.4, p.turn - 0.1)
+            moist = 0.26 * gentle + 0.18 * broad + 0.12 * veil + 0.06 * micro
+            lift = 0.24 * gentle + 0.18 * veil + 0.10 * micro + 0.05 * curl
+        elif p.kind == "radiation_fog":
+            # Shallow nocturnal radiation fog: continuous pooling near ground with thicker
+            # low-lying pockets and wispy upper wisps dissolving into clear air above.
+            pool = n(x, y, 1400 * sc, 52, 1.35, p.turn)
+            bank = n(X, Y, 1.25 * r, 53, 1.75, p.turn + 0.12)
+            wisp = n(X, Y, 0.42 * r, 54, 2.0, p.turn - 0.14)
+            moist = 0.52 * pool + 0.38 * broad + 0.34 * bank + 0.16 * wisp + 0.10
+            lift = 0.28 * pool + 0.32 * bank + 0.18 * wisp + 0.10 * curl
         elif p.kind == "mist":
             wisp = n(X, Y, 1.35 * r, h + 9, 2.5, p.turn)
             fine_w = n(X, Y, 0.45 * r, h + 10, 2.0, p.turn + 0.18)
@@ -249,6 +333,17 @@ class Weather:
             )
             moist = 0.60 * broad + 0.43 * patch + 0.53 * fibres
             lift, rough = fibres, 0.48 * n(X, Y, 0.078 * r, 63, 7.0, p.turn)
+        elif p.kind == "cirrocumulus":
+            # High-altitude ice mackerel ripples: fine crisp cloudlets arranged in delicate wave bands.
+            u = (c * X + s * Y) / p.aspect
+            v = c * Y - s * X
+            ripples = 0.46 * torch.cos(2.0 * math.pi * (v + 0.32 * r * dy) / (2.1 * r))
+            beads = self.cells(u + 0.08 * r * curl, v, 0.62 * r, 75)
+            fibres = n(X, Y, 0.32 * r, 61, 4.8, p.turn)
+            env_cc = torch.sigmoid(1.25 * (0.60 * broad + 0.45 * patch) + 0.15)
+            moist = env_cc * (0.64 * beads + 0.44 * ripples + 0.28 * fibres + 0.24) - 0.34
+            lift = env_cc * (0.72 * beads + 0.50 * ripples + 0.22 * fibres)
+            rough = 0.38 * n(X, Y, 0.12 * r, 63, 4.5, p.turn)
         elif p.kind == "cirrostratus":
             # Broad continuous translucent high-altitude ice sheet with faint fibrous striations.
             fibres = 0.52 * n(X, Y, 0.62 * r, 61, 5.5, p.turn) + 0.32 * n(X, Y, 0.22 * r, 62, 7.5, p.turn)
@@ -313,26 +408,46 @@ def evolve(weather, p, x, y, ds):
         shape = torch.exp(-2.8 * f)
         return aod * (shape / shape.mean()) / p.depth
     if p.kind == "uniform_mist":
-        # Continuous, whole-domain translucent ground mist: smooth optical depth everywhere
-        # with gentle large-scale moisture breathing and shallow boundary-layer decay.
-        base_tau = 0.06 + 0.34 * (amount**1.15)
-        mod = torch.exp((0.46 * m + 0.16 * lift + 0.08 * rough).clamp(-0.65, 0.75))
-        # Subtle vertical profile concentrated near the ground (0..140 m)
-        shape = torch.exp(-1.65 * f) * torch.sigmoid((0.96 - f) * 18.0)
-        return (base_tau * mod) * (shape / shape.mean()) / p.depth
+        # Continuous, whole-domain 3D ground-hugging mist:
+        # - Significantly denser (lower transparency) close to the ground (f -> 0)
+        #   via a two-scale boundary-layer exponential gradient (~7-10x denser at ground than top)
+        # - Spatially undulating inversion top z_top(x, y) + 3D height-varying billows
+        #   so it has true 3D volumetric distribution rather than a flat 2D sheet.
+        base_tau = 0.07 + 0.36 * (amount**1.12)
+        mod_2d = torch.exp((0.36 * m + 0.14 * lift + 0.05 * rough).clamp(-0.48, 0.55))
+        # Spatially varying inversion top (0.68..1.05 of depth) and gentle 3D internal eddies
+        z_top = 0.82 + 0.18 * torch.tanh(0.85 * m + 0.55 * lift)
+        f_eff = (f / z_top.clamp_min(0.45)).clamp_min(0.0)
+        # Two-scale vertical decay: dense surface inversion layer + soft elevated mist halo
+        vertical = (0.72 * torch.exp(-4.6 * f_eff) + 0.28 * torch.exp(-1.55 * f_eff)) * torch.sigmoid(
+            (1.02 - f_eff) * 14.0
+        )
+        # Subtle 3D volumetric undulation across altitude so upper mist drifts organically
+        phase_3d = f * 3.8
+        eddy_3d = 1.0 + 0.16 * (f.clamp(0.0, 1.0) ** 0.7) * torch.tanh(
+            0.7 * (dx * torch.cos(phase_3d) + dy * torch.sin(phase_3d)) + 0.35 * rough
+        )
+        raw_3d = vertical * eddy_3d.clamp_min(0.45)
+        # Normalize per-column mean to preserve exact horizontal tau calibration (world-invariant)
+        norm_col = raw_3d.mean(dim=0, keepdim=True).clamp_min(1e-6)
+        return (base_tau * mod_2d) * (raw_3d / norm_col) / p.depth
     ice = p.kind in ICE_KINDS
     fog = p.kind in GROUND_FOG_KINDS
     deep = p.kind in CONVECTIVE_KINDS
+    sc_family = p.kind in STRATOCUMULUS_KINDS
+    wave_family = p.kind in WAVE_KINDS
     a = weather.angle + p.turn
     c, s = math.cos(a), math.sin(a)
     dz = p.depth / n
     pressure = 1013.0 * torch.exp(-z / 8200)
     env = 16.0 - 0.0065 * z
     if fog:
-        env = 9.0 + 1.4 * f
+        env = 9.0 + 1.6 * f
     phase = f * 4.1
     swirl = dx * torch.cos(phase) + dy * torch.sin(phase)
     instability = lift + 0.28 * rough + 0.19 * swirl + 0.20 * m
+    top = None
+    bot = None
     if p.kind == "cellular":
         top = (
             0.181 + 0.052 * torch.sigmoid(2.5 * lift) + 0.58 * torch.sigmoid(5.0 * (instability - 1.93))
@@ -347,59 +462,116 @@ def evolve(weather, p, x, y, ds):
         top = 0.22 + 0.54 * torch.sigmoid(3.5 * (instability - 0.96))
         source = 0.72 * m + 0.91 * lift + 0.18 * rough
         profile = -0.12 - 5.0 * (f - top).clamp_min(0.0) - 4.1 * (0.18 - f).clamp_min(0.0)
-    elif p.kind in ("veil", "ribbon", "cirrostratus"):
-        source = 0.65 * m + 0.23 * lift + 0.12 * rough
-        profile = 0.34 - 2.0 * (f - 0.46).square()
+    elif sc_family:
+        # True 3D domed stratocumulus: spatially varying cloud-top relief top(x, y)
+        # and gentle LCL base undulation bot(x, y) eliminate flat equal-thickness slabs
+        # and generate strong 3D sunlit-dome vs. shadowed-crevice contrast.
+        if p.kind == "stratocumulus_castellanus":
+            # Flat Sc deck (~0.36) with tall localized convective turrets shooting up to 0.94!
+            top = 0.24 + 0.22 * torch.sigmoid(2.4 * m) + 0.50 * torch.sigmoid(4.2 * (instability - 0.78))
+            bot = 0.09 + 0.04 * torch.tanh(0.6 * m)
+            source = 0.78 * m + 0.76 * lift + 0.18 * rough
+            profile = 0.16 - 4.8 * (f - top).clamp_min(0.0) - 4.4 * (bot - f).clamp_min(0.0)
+        elif p.kind == "stratocumulus_lenticularis":
+            # Smooth aerodynamic domed pillows with layered vertical taper
+            top = 0.26 + 0.58 * torch.sigmoid(2.8 * (lift + 0.45 * m - 0.15))
+            bot = 0.16 + 0.08 * torch.sigmoid(-1.8 * lift)
+            source = 0.84 * m + 0.62 * lift + 0.10 * rough
+            profile = 0.20 - 4.4 * (f - top).clamp_min(0.0) - 4.0 * (bot - f).clamp_min(0.0)
+        elif p.kind == "stratocumulus_cumulogenitus":
+            # Thick lingering convective cores + thinner spreading horizontal shelves
+            top = 0.22 + 0.26 * torch.sigmoid(2.2 * m) + 0.42 * torch.sigmoid(3.6 * (instability - 0.55))
+            bot = 0.11 + 0.05 * torch.tanh(-0.5 * lift)
+            source = 0.80 * m + 0.66 * lift + 0.16 * rough
+            profile = 0.18 - 4.6 * (f - top).clamp_min(0.0) - 4.0 * (bot - f).clamp_min(0.0)
+        else:
+            # Closed-cell, sheet, rolls, broken Sc: pronounced 3D billow domes (0.28..0.88)
+            top = 0.20 + 0.70 * torch.sigmoid(2.6 * (0.75 * lift + 0.45 * m - 0.10))
+            bot = 0.11 + 0.05 * torch.tanh(-0.7 * m)
+            source = 0.82 * m + 0.58 * lift + 0.15 * rough
+            profile = 0.22 - 4.5 * (f - top).clamp_min(0.0) - 4.2 * (bot - f).clamp_min(0.0)
+    elif wave_family:
+        # 3D undulating gravity-wave cloud: ridge altitude & thickness rise on crests, dip in troughs!
+        crest_pos = torch.sigmoid(2.4 * lift)
+        z_mid = 0.30 + 0.36 * crest_pos
+        half_thick = 0.14 + 0.26 * crest_pos
+        top = (z_mid + half_thick).clamp(0.25, 0.94)
+        bot = (z_mid - half_thick).clamp(0.06, 0.60)
+        source = 0.84 * m + 0.78 * lift + 0.14 * rough
+        profile = 0.22 - 4.6 * (f - top).clamp_min(0.0) - 4.2 * (bot - f).clamp_min(0.0)
+    elif p.kind in ("veil", "ribbon", "cirrostratus", "altostratus"):
+        z_mid = 0.44 + 0.12 * torch.tanh(0.7 * lift)
+        source = 0.65 * m + 0.26 * lift + 0.12 * rough
+        profile = 0.30 - 2.3 * (f - z_mid).square()
     elif p.kind == "anvil":
-        source = 0.78 * m + 0.34 * lift + 0.14 * rough
-        profile = 0.28 - 2.4 * (f - 0.62).square()
+        top = 0.46 + 0.42 * torch.sigmoid(2.4 * (lift + 0.4 * m))
+        source = 0.78 * m + 0.38 * lift + 0.14 * rough
+        profile = 0.24 - 3.6 * (f - top).clamp_min(0.0) - 2.8 * (0.24 - f).clamp_min(0.0)
+    elif p.kind == "radiation_fog":
+        # Strong ground-hugging nocturnal radiation fog: steepest density near z=0
+        z_top = 0.38 + 0.46 * torch.sigmoid(2.0 * (m + 0.4 * lift))
+        source = 1.05 * m + 0.28 * lift + 0.08 * rough
+        profile = 0.44 - 2.8 * f - 3.8 * (f - z_top).clamp_min(0.0)
     elif fog:
         source = 1.12 * m + 0.30 * lift + 0.075 * rough
-        profile = (0.32 if p.kind == "mist" else 0.38) - 1.85 * f
-    elif p.kind == "waves":
-        # Lenticular/undulatus wave layer: thin, peaked near mid-inversion with tapered flanks.
-        source = 0.86 * m + 0.68 * lift + 0.14 * rough
-        profile = 0.22 - 4.2 * (f - 0.48).square()
-    elif p.kind == "altocumulus":
-        source = 0.82 * m + 0.66 * lift + 0.16 * rough
-        profile = 0.16 - 3.6 * (f - 0.44).square()
-    elif p.kind in ("stratocumulus", "stratocumulus_sheet", "stratocumulus_rolls", "broken_stratocumulus"):
-        source = 0.90 * m + 0.44 * lift + 0.12 * rough
-        profile = 0.26 - 3.0 * (f - 0.48).square()
+        profile = (0.32 if p.kind == "mist" else 0.38) - 2.15 * f
+    elif p.kind in ("altocumulus", "cirrocumulus"):
+        top = 0.28 + 0.52 * torch.sigmoid(3.0 * (lift + 0.35 * m - 0.15))
+        bot = 0.14 + 0.06 * torch.tanh(-0.5 * lift)
+        source = 0.82 * m + 0.70 * lift + 0.16 * rough
+        profile = 0.18 - 4.4 * (f - top).clamp_min(0.0) - 3.8 * (bot - f).clamp_min(0.0)
     else:
-        source = 0.9 * m + 0.55 * lift + 0.16 * rough
-        profile = 0.13 - 2.8 * (f - 0.42).square()
+        # stratus, wispy, floccus, thin, cirrus: add gentle 3D top undulation so nothing is a flat slab
+        top = 0.32 + 0.44 * torch.sigmoid(2.4 * (lift + 0.35 * m))
+        source = 0.88 * m + 0.55 * lift + 0.16 * rough
+        profile = 0.16 - 3.8 * (f - top).clamp_min(0.0) - 3.0 * (0.14 - f).clamp_min(0.0)
+
     forcing = p.bias + source + 1.52 * (amount - 0.5) + profile + 0.13 * swirl
     amp = {
         "fog": 0.118,
         "mist": 0.036,
+        "radiation_fog": 0.056,
         "advection": 0.068,
         "valley": 0.058,
         "thin": 0.205,
         "veil": 0.125,
         "ribbon": 0.165,
-        "waves": 0.24,
-        "altocumulus": 0.26,
-        "stratocumulus": 0.34,
-        "stratocumulus_sheet": 0.32,
-        "stratocumulus_rolls": 0.34,
-        "broken_stratocumulus": 0.36,
+        "waves": 0.48,
+        "lee_waves": 0.52,
+        "altocumulus": 0.38,
+        "altostratus": 0.14,
+        "stratocumulus": 0.46,
+        "stratocumulus_sheet": 0.42,
+        "stratocumulus_rolls": 0.48,
+        "broken_stratocumulus": 0.52,
+        "stratocumulus_lenticularis": 0.48,
+        "stratocumulus_castellanus": 0.52,
+        "stratocumulus_cumulogenitus": 0.48,
         "congestus": 0.52,
         "cirrus": 0.052,
+        "cirrocumulus": 0.064,
         "cirrostratus": 0.034,
         "anvil": 0.088,
         "floccus": 0.28,
-        "stratus": 0.38,
+        "stratus": 0.34,
         "wispy": 0.215,
         "cellular": 0.245,
         "open_cell": 0.42,
     }.get(p.kind, 0.43)
     if p.kind == "cellular":
         forcing = forcing + 1.70 * (instability - 1.62).clamp_min(0.0)
-    if p.kind in ("mist", "advection", "valley"):
+    if p.kind in ("mist", "advection", "valley", "radiation_fog"):
         forcing = 0.42 * F.softplus((forcing + 0.35) / 0.42) - 0.18
-    if p.kind == "cirrostratus":
+    if p.kind in ("cirrostratus", "altostratus"):
         forcing = 0.45 * F.softplus((forcing + 0.40) / 0.45) - 0.10
+    elif not fog and not ice:
+        # Smooth organic edge feathering: gently rounds the condensation onset near forcing ~ 0
+        # so thin cloud skirts feather continuously into clear sky while dense cores remain solid.
+        forcing = torch.where(
+            forcing > -0.65,
+            0.26 * F.softplus((forcing + 0.16) / 0.26) - 0.14,
+            forcing,
+        )
     forcing = forcing - (f - 0.84).clamp_min(0.0) * 6.5
     vap = (saturation(env, pressure, ice) + amp * forcing).clamp_min(0.0)
     vap, liquid, temp = adjust(vap, torch.zeros_like(vap), env, pressure, ice)
@@ -434,6 +606,11 @@ def evolve(weather, p, x, y, ds):
     if deep:
         lid = torch.sigmoid((top - f) * 20.0)
         base = torch.sigmoid((f - 0.092) * 33.0)
+        liquid = liquid * base * lid
+    elif (sc_family or wave_family) and top is not None and bot is not None:
+        # Clean domed cloud top and undulating LCL base for genuine 3D thickness relief
+        lid = torch.sigmoid((top - f) * 16.0)
+        base = torch.sigmoid((f - bot) * 22.0)
         liquid = liquid * base * lid
     water = 0.001 * liquid * density
     radius = p.radius_um * 1e-6 * (1.0 + 0.14 * torch.tanh(lift))
