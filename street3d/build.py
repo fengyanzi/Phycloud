@@ -18,6 +18,7 @@ from cloudsim_v5.config import (
     CONVECTIVE_KINDS,
     GROUND_FOG_KINDS,
     GROUND_KINDS,
+    ICE_KINDS,
     PROFILES,
     TYPE_LABELS,
     profiles,
@@ -107,7 +108,8 @@ def _domain_for_layers(layer_list, nz_default=40):
     if len(layer_list) == 1 and layer_list[0].kind in GROUND_FOG_KINDS:
         depth = max(depth, 160.0)
         return 0.0, depth, min(nz_default, 32)
-    return float(low), float(depth), nz_default
+    nz_use = max(nz_default, 48) if (len(layer_list) > 1 and depth > 1000.0) else nz_default
+    return float(low), float(depth), nz_use
 
 
 def _sculpt_convective(
@@ -122,6 +124,7 @@ def _sculpt_convective(
     device,
     roll_shift_amp=0.0,
     spacing=SPACING,
+    tall_turret=False,
 ):
     """Sculpt realistic 3D convective cloud morphology directly into float32 beta.
 
@@ -141,9 +144,10 @@ def _sculpt_convective(
     sup_core = F.avg_pool2d(tau2d[None, None], k_core, 1, k_core // 2)[0, 0]
     sup_broad = F.avg_pool2d(tau2d[None, None], k_broad, 1, k_broad // 2)[0, 0]
     # Small isolated thermals stay genuinely shallow; mature clusters grow tall domes.
-    cluster_factor = 1.0 - torch.exp(-sup_broad / 3.4)
-    core_factor = 1.0 - torch.exp(-sup_core / 2.2)
-    reach = (0.16 + 0.56 * cluster_factor + 0.26 * core_factor * cluster_factor).clamp(0.16, 0.98)
+    cluster_factor = 1.0 - torch.exp(-sup_broad / (2.8 if tall_turret else 3.4))
+    core_factor = 1.0 - torch.exp(-sup_core / (1.8 if tall_turret else 2.2))
+    base_reach = 0.20 if tall_turret else 0.16
+    reach = (base_reach + 0.55 * cluster_factor + 0.25 * core_factor * cluster_factor).clamp(base_reach, 0.99 if tall_turret else 0.98)
     # Local core-to-margin ratio drives inward tapering of upper cloud turrets.
     core_ratio = (sup_core / (sup_broad + 0.35)).clamp(0.0, 1.5)
 
@@ -179,7 +183,8 @@ def _sculpt_convective(
         local_depth = (r_slice * depth).clamp_min(0.14 * depth)
         h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
         # Map into source volume height with dome-shaped billow undulation at the top.
-        dome_warp = (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * (48.0 * noise(118.0, 6) + 22.0 * noise(56.0, 7) + 10.0 * fine)
+        dome_scale = 1.18 if tall_turret else 1.0
+        dome_warp = dome_scale * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * (48.0 * noise(118.0, 6) + 22.0 * noise(56.0, 7) + 10.0 * fine)
         zz = z_lcl + h_norm * (0.92 * depth) + dome_warp
 
         coord = torch.stack(
@@ -213,14 +218,30 @@ def _sculpt_convective(
     return field
 
 
-def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False):
+def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False, kind=""):
     """3D shear/turbulence refinement for stratiform, wave, cirrus, and ground fog layers."""
     lx, ly, dz = nx * ds, ny * ds, depth / nz
     field = torch.empty_like(raw)
     z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
     x = torch.arange(nx, device=device)[None, None, :] * ds
     f = z / depth
-    amp_xy = 0.35 if is_ground else 0.72
+
+    is_uniform = kind in ("uniform_mist", "haze")
+    is_wave = kind == "waves"
+    is_ice = kind in ICE_KINDS
+    if is_uniform:
+        amp_xy, z_warp, dil_base, shear_x = 0.18, 0.05, 0.0, 14.0
+    elif is_wave:
+        amp_xy, z_warp, dil_base, shear_x = 0.32, 0.07, 0.0004, 38.0
+    elif kind in ("stratocumulus", "stratocumulus_sheet", "stratocumulus_rolls", "broken_stratocumulus"):
+        amp_xy, z_warp, dil_base, shear_x = 0.38, 0.09, 0.0006, 42.0
+    elif is_ice:
+        amp_xy, z_warp, dil_base, shear_x = 0.55, 0.10, 0.0003, 96.0
+    elif is_ground:
+        amp_xy, z_warp, dil_base, shear_x = 0.35, 0.08, 0.0004, 24.0
+    else:
+        amp_xy, z_warp, dil_base, shear_x = 0.70, 0.13, 0.0009, 60.0
+
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
 
@@ -230,22 +251,25 @@ def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False
         q = noise(160.0, 0)
         r = noise(76.0, 1)
         fine = noise(34.0, 2)
-        xx = x - (24.0 if is_ground else 64.0) * f + amp_xy * (26.0 * q + 14.0 * r)
+        xx = x - shear_x * f + amp_xy * (26.0 * q + 14.0 * r)
         yy = y + amp_xy * (24.0 * noise(140.0, 3) + 12.0 * noise(68.0, 4))
-        zz = z + (0.08 if is_ground else 0.14) * depth * (0.6 * q + 0.4 * r)
+        zz = z + z_warp * depth * (0.6 * q + 0.4 * r)
         coord = torch.stack(
             [xx * (2.0 / max(ds, lx - ds)) - 1.0, yy * (2.0 / max(ds, ly - ds)) - 1.0, (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0],
             dim=-1,
         )
         work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
         edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
-        fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
+        fade_span = 160.0 if is_uniform else 310.0
+        fade = ((edge - (12.0 if is_uniform else 24.0)) / fade_span).clamp(0.0, 1.0)
         taper = fade.square() * (3.0 - 2.0 * fade)
         top = ((depth - z) / max(24.0, 0.14 * depth)).clamp(0.0, 1.0)
         base_g = 1.0 if is_ground else (z / max(20.0, 0.10 * depth)).clamp(0.0, 1.0)
-        dil = (0.0005 if is_ground else 0.0010) * (1.0 + 0.5 * r + 0.4 * fine).clamp_min(0.0)
+        dil = dil_base * (1.0 + 0.5 * r + 0.4 * fine).clamp_min(0.0)
+        gain_r = 0.05 if is_uniform else (0.08 if is_ground else 0.13)
+        gain_f = 0.06 if is_uniform else (0.10 if is_ground else 0.15)
         field[:, row : row + work.shape[1]] = (work - dil).clamp_min(0.0) * taper * top * base_g * torch.exp(
-            (0.08 if is_ground else 0.14) * r + (0.10 if is_ground else 0.16) * fine - 0.02
+            gain_r * r + gain_f * fine - 0.02
         )
     return field
 
@@ -306,7 +330,7 @@ def _generate_once(
     combined = torch.zeros((nz_use, ny, nx), device=device)
     primary_p = layer_list[0]
     for idx, p in enumerate(layer_list):
-        if p.kind == "streets":
+        if p.kind == "streets" and len(layer_list) == 1:
             p = replace(p, base=base, depth=depth, cell=386.0, aspect=1.22, lift=2.9, bias=-0.30 + bias_offset)
         else:
             p = replace(p, bias=p.bias + bias_offset)
@@ -332,6 +356,7 @@ def _generate_once(
                 device=device,
                 roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
                 spacing=SPACING,
+                tall_turret=p.kind == "congestus",
             )
         else:
             sculpted = _sculpt_general(
@@ -344,6 +369,7 @@ def _generate_once(
                 seed=seed + 131 * idx,
                 device=device,
                 is_ground=p.kind in GROUND_KINDS,
+                kind=p.kind,
             )
 
         if len(layer_list) == 1:
@@ -450,10 +476,20 @@ def describe(
     spec = abs(np.fft.rfft(avg))[1:]
     period = ly / (1 + int(np.argmax(spec))) if spec.size and spec.max() > 0 else ly
     is_fog = len(layer_list or [p]) == 1 and p.kind in GROUND_KINDS
-    tint = [0.85, 0.91, 0.98] if p.kind == "haze" else [0.92, 0.95, 0.98] if is_fog else [1.0, 0.996, 0.99]
+    tint = (
+        [0.85, 0.91, 0.98]
+        if p.kind == "haze"
+        else [0.90, 0.94, 0.98]
+        if p.kind == "uniform_mist"
+        else [0.92, 0.95, 0.98]
+        if is_fog
+        else [1.0, 0.996, 0.99]
+    )
     title = TYPE_LABELS.get(cloud_type, cloud_type)
     if "+" in cloud_type:
         title = " + ".join(TYPE_LABELS.get(part.split("=")[0], part.split("=")[0]) for part in cloud_type.split("+"))
+    scale_floor = 0.015 if is_fog else SCALE
+    scale_val = max(scale_floor, float(beta.max()) * (1.05 if is_fog else 1.0))
     return dict(
         nx=int(nx),
         ny=int(ny),
@@ -465,7 +501,7 @@ def describe(
         lx=float(lx),
         ly=float(ly),
         spacing=float(SPACING),
-        scale=max(SCALE, float(beta.max())),
+        scale=float(scale_val),
         seed=int(cfg.seed),
         cloudType=cloud_type,
         title=title,

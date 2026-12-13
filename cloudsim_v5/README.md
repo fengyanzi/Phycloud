@@ -97,11 +97,11 @@ print(loss.item(), {k: v.item() for k, v in details.items()})
 上述文献用于物理公式及方法背景，当前程序独立实现了简化方案。形态参数尚未使用真实云统计量反演或标定。
 
 
-## v6 扩展更新
+## v6 / v6.3 扩展更新
 
-- 新增 6 类接入三维湿过程与三波段辐射传输的组织先验：`mist`（斑块薄雾）、`advection`（平流雾带）、`valley`（河谷薄雾）、`open_cell`（开放胞状云）、`waves`（波状云列）、`ribbon`（高空薄云带）。
-- `--types` 与 `profiles()` 现已支持非重叠升序自定义 `+` 多层组合语法，例如：
+- **25 类单层物理云雾预设**：在原有基础云型之外，全面接入 `mist`（斑块薄雾）、`uniform_mist`（广域均匀薄雾）、`advection`（平流雾带）、`valley`（河谷薄雾）、`open_cell`（开放胞状云）、`waves`（宽波状起伏云）、`ribbon`（高空薄云带）、4 类公里级大尺度层积云（`stratocumulus`、`stratocumulus_sheet`、`stratocumulus_rolls`、`broken_stratocumulus`）、`altocumulus`（高积云群）、`congestus`（浓积云塔）、`cirrostratus`（卷层云幕）与 `anvil`（对流云砧）。
+- **物理耦合多层配方与 Ekman 风向偏转**：新增 7 组真实多层气象配方（`morning_valley_cumulus`、`marine_advection_streets`、`marine_stratocumulus_mist`、`mist_waves_cirrus`、`frontal_system`、`convective_outflow`、`coastal_open_cell_veil`），按高度自动叠加 Ekman 风向偏转并保持自上而下的多层斜影耦合；同时支持任意非重叠升序自定义 `+` 多层组合语法：
 
 ```powershell
-python -m cloudsim_v5 --types mist advection valley open_cell waves "mist=0.65+open_cell+cirrus=0.55" --out output/v6_nadir
+python -m cloudsim_v5 --types uniform_mist stratocumulus broken_stratocumulus marine_stratocumulus_mist "uniform_mist=0.65+broken_stratocumulus+cirrus=0.55" --out output/v6_nadir
 ```

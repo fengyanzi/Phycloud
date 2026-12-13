@@ -2,7 +2,7 @@
 import math
 import torch
 import torch.nn.functional as F
-from .config import GROUND_FOG_KINDS
+from .config import GROUND_FOG_KINDS, ICE_KINDS
 from .weather import Volume, volume
 
 
@@ -35,10 +35,10 @@ def refine(weather, p, bounds):
     All perturbations precede ray integration, none are painted on the final RGB.
     """
     ds = weather.scene.grid_m
-    if p.kind == "haze":
+    if p.kind in ("haze", "uniform_mist"):
         return volume(weather, p, bounds)
     a, b, c, d = bounds
-    dx = ds / 3 if p.kind != "cirrus" else ds / 2
+    dx = ds / 2 if p.kind in ICE_KINDS else ds / 3
     left, top = math.floor(a / dx) - 1, math.floor(b / dx) - 1
     w = math.ceil(c / dx) - left + 2
     h = math.ceil(d / dx) - top + 2
@@ -49,7 +49,7 @@ def refine(weather, p, bounds):
     )
     n = weather.noise
     scale = min(1.6, max(0.65, p.cell / 168.0))
-    aspect = 5.0 if p.kind == "cirrus" else 1.22
+    aspect = 5.0 if p.kind in ICE_KINDS else 1.22
 
     def eddy(i):
         return (
@@ -64,10 +64,15 @@ def refine(weather, p, bounds):
         "advection": 0.40,
         "valley": 0.34,
         "cirrus": 0.41,
+        "cirrostratus": 0.32,
+        "anvil": 0.48,
         "cellular": 0.64,
         "veil": 0.66,
         "ribbon": 0.62,
-        "waves": 0.58,
+        "waves": 0.54,
+        "altocumulus": 0.62,
+        "stratocumulus": 0.72,
+        "congestus": 0.88,
         "open_cell": 0.80,
     }.get(p.kind, 0.83)
     xx = x + amp * eddy(83).clamp(-31, 31)
@@ -77,8 +82,6 @@ def refine(weather, p, bounds):
     )
     core = volume(weather, p, (a - 40, b - 40, c + 40, d + 40))
     g = grid(core, xx, yy)
-    # Interpolate columns together. Fine variations change liquid loading,
-    # and therefore both optical depth and lighting.
     beta = F.grid_sample(core.beta[None], g[None], align_corners=True, padding_mode="border")[0]
     beta.mul_(torch.exp(amp * rough - 0.008 * amp**2))
     return Volume(beta, left * dx, top * dx, dx, p)
@@ -144,8 +147,6 @@ def view_layer(weather, layers, index, x, y, limits):
     sx, sy = cfg.slope
     z0 = p.base + 0.5 * p.depth
     a, b, c, d = limits
-    # Shear the beam grid rather than interpolating a shadow at every step.
-    # Each optical path remains straight across the entire volume.
     ds = max(cfg.grid_m / 3, cfg.gsd_m)
     mx, my = abs(sx) * p.depth / 2 + ds, abs(sy) * p.depth / 2 + ds
     left, top = math.floor((a - mx) / ds) * ds, math.floor((b - my) / ds) * ds
@@ -155,8 +156,6 @@ def view_layer(weather, layers, index, x, y, limits):
     for upper in layers[index + 1 :]:
         higher += illuminated(weather, upper, box, xx, yy, z0) * (1 - upper.g**2) / (1 - p.g**2)
     v, beam = illuminated(weather, p, box, xx, yy, z0, capture=True, above=higher)
-    # Keep the vertical mesh invariant to changes of solar geometry, including
-    # floating-point interpolation of the advected fields on a finite grid.
     del v
     v = refine(weather, p, limits)
     uv = grid(v, x, y)
@@ -230,8 +229,6 @@ def transfer(clear, weather, layers, left, top):
         down *= torch.exp(-s)
         detail *= torch.exp(-kappa * v)
         sky_beam *= torch.exp(-kappa * s)
-        # Approximate conservative two-stream slab plus 3D directional shading.
-        # Use the view cosine (=1) for all surface-to-sensor transmissions.
         transmitted = 2.0 / (2.0 + (1 - p.g) * v)
         total_up *= transmitted
         scatter_down *= 2.0 / (2.0 + (1 - p.g) * s)
@@ -239,24 +236,21 @@ def transfer(clear, weather, layers, left, top):
             tint = (
                 [0.69, 0.74, 0.80]
                 if p.kind == "haze"
+                else [0.76, 0.81, 0.86]
+                if p.kind == "uniform_mist"
                 else [0.78, 0.82, 0.86]
                 if p.kind == "mist"
                 else [0.79, 0.81, 0.83]
             )
             air = clear.new_tensor(tint)[:, None, None]
             path = path * transmitted + (1.0 - torch.exp(-v)) * air * (0.63 + 0.37 * light)
-            # Extinction of ground detail in a fog/aerosol column.
             detail *= torch.exp(-(1 - kappa) * v)
             total_up *= (0.22 * transmitted + 0.78 * torch.exp(-v)) / transmitted
         else:
             r = (1 - p.g) * v / (2 * cfg.mu + (1 - p.g) * v)
-            # The directional contribution is integrated in the volume. The
-            # diffuse source is a closure, not a multiple-scattering solution.
             diffuse_light = 0.52 + 0.33 * (1.0 - torch.exp(-0.16 * col))
             source = r * (diffuse_light + 0.58 * light)
             path = transmitted * path + source
-    # Direct solar plus forward-scattered and diffuse skylight. Keep physical
-    # direct transmittance separate from these effective transport coefficients.
     diffuse_sky = 0.17
     ground = diffuse_sky + (1.0 - diffuse_sky) * (
         sky_beam + 0.70 * blur((scatter_down - sky_beam).clamp_min(0), far)

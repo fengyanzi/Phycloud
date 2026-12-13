@@ -48,7 +48,7 @@ python -m street3d.labels --volume output/seed2036/streets.npz
 
 ## v6 扩展更新
 
-- **多云型与多层三维构建**：`street3d.build` 新增 `--type`（支持 `streets`、`cumulus`、`open_cell`、`cellular_cumulus`、`waves`、`mist`、`fog`、`advection`、`valley`、`veil_cumulus` 及 `+` 自定义组合）与 `--ground-image`（可选嵌入遥感底图并在查看器中切换）。
+- **多云型与多层三维构建**：`street3d.build` 支持全部 25 类单层预设（含 `uniform_mist`、4 类大尺度层积云 `stratocumulus`/`stratocumulus_sheet`/`stratocumulus_rolls`/`broken_stratocumulus`、`congestus`、宽波状云 `waves` 等）、13 组物理耦合多层配方（如 `marine_advection_streets`、`marine_stratocumulus_mist`）及 `+` 自定义组合；大跨度多层场景自动扩展垂直层数，贴地薄雾自动收紧量化标尺以保留细微消光梯度；支持 `--ground-image` 嵌入遥感底图。
 - **形态重构与解耦消融**：云底采用平整微起伏 LCL 过渡，结合两尺度水平支撑与随高度收窄的 3D 夹卷稀释，改善小热泡柱状感；卷轴先验拆分为独立参数 `--roll-amp`、`--roll-bias`、`--roll-shift`、`--intermittency`，并支持 `--target-fraction` 自动对齐覆盖率做干净消融。
 - **元数据驱动查看器**：`volume.glsl`、`app.js` 与 `viewer.html` 全面改为从 `scene` 元数据读取域尺寸、留边与高度刻度，并新增 1×–5× 垂直比例滑块以便观察近地薄雾结构。`labels.py` 自检已兼容任意 `dx != dz` 网格。
 
