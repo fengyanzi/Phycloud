@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>云雾图谱 · 遥感正俯视</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+:root{color-scheme:dark;--bg:#0c171c;--text:#edf5f6;--sub:#a2b7bd;--line:#2b3f46;--accent:#91ddcc;--dim:#16282e}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 "Segoe UI","Microsoft Yahei","Pingfang SC",sans-serif}
+main,header,footer{width:94%;max-width:1620px;margin:auto}
+header,footer,.between,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer,.between{justify-content:space-between}
+header{padding:24px 0 19px;border-bottom:1px solid var(--line)}
+h1,h2,h3,p{margin:0} h1{font-size:25px;letter-spacing:1px}h2{font-size:26px;line-height:1.3;margin:10px 0}
+small,footer,.sub{color:var(--sub);font-size:13px}
+.mono,.mark{font:13px/1.6 Consolas,"Courier New",monospace;letter-spacing:.055em}
+.mark{font-weight:600;color:var(--accent);letter-spacing:.14em}
+nav{padding:19px 0}.tabs{display:flex;gap:5px;flex-wrap:wrap}
+button,.file{border:1px solid var(--line);font:inherit;font-size:14px;cursor:pointer;border-radius:7px;background:var(--dim);color:var(--text);padding:7px 13px;transition:background .18s}
+button:hover,.file:hover,button:focus-visible{background:#2a434a;outline:1px solid var(--accent)}
+button.on,.action{color:#10242b;background:var(--accent);font-weight:600;border-color:transparent}
+button.on:hover,.action:hover{background:#b4f5e8}
+#tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:20px 14px}
+.tile{border:0;padding:0 0 3px;overflow:hidden;background:transparent;text-align:left;display:block}
+.tile img{width:100%;display:block;aspect-ratio:1/1;border-radius:6px}
+.tile div{padding:9px 3px 1px;display:flex;align-items:center;gap:9px;font-size:15px;font-weight:500}
+.tile .mono{color:var(--accent);font-size:12px}
+.tile .icon{margin-left:auto;color:var(--sub);padding-right:4px}
+footer{margin:28px auto 0;border-top:1px solid var(--line);padding:18px 0 26px}
+.viewer{display:grid;grid-template-columns:minmax(0,1fr) minmax(310px,340px);gap:26px;align-items:start}
+#stage{display:flex;justify-content:center;border:1px solid var(--line);background:#081115;border-radius:9px;overflow:hidden;position:relative}
+#canvas{width:min(100%,max(530px,calc(100vh - 206px)));height:auto;aspect-ratio:1;display:block;touch-action:none;cursor:grab}
+#canvas:active{cursor:grabbing}
+#busy{position:absolute;top:42%;color:var(--accent);background:#10252d;padding:9px 20px;border-radius:7px}
+aside{display:grid;gap:15px}aside section{border-bottom:1px solid var(--line);padding-bottom:15px}
+aside p{color:#bdd0d5;font-size:14px;line-height:1.75}
+#stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px}
+#stats strong{display:block;font:20px/1.6 Consolas,monospace}
+#layers{margin-top:7px}#layers>div,.range{display:flex;align-items:center;gap:10px;justify-content:space-between;font-size:14px;line-height:1.9}
+#layers .mono{color:var(--sub)}
+.range input{flex:1;min-width:65px;accent-color:var(--accent)}
+.range output{width:56px;text-align:right;color:var(--accent);font-family:monospace}
+#legend{height:9px;border-radius:4px;margin:10px 0 2px}
+#tools{margin-top:10px}.file{display:inline-block} #sceneNav{flex-wrap:nowrap}#sceneNav button{padding:6px 12px}
+#explain{min-height:20px}.top{margin-bottom:7px}
+#strip{display:flex;gap:7px;overflow:auto;padding:5px 0 9px;margin-top:14px;scrollbar-width:thin}
+#strip button{padding:2px;flex:0 0 62px;overflow:hidden;border-radius:6px}
+#strip img{width:100%;display:block;border-radius:4px}
+@media(max-width:1100px){#tiles{grid-template-columns:repeat(4,1fr)}.viewer{gap:14px;grid-template-columns:minmax(0,1fr) 306px}#stage{position:sticky;top:10px}}
+@media(max-width:840px){#tiles{grid-template-columns:repeat(3,1fr)}.viewer{grid-template-columns:1fr}#stage{position:relative;top:0}#canvas{width:100%}header{padding:14px 0}nav{padding:12px 0}aside{gap:10px}.tabs button{font-size:13px;padding:6px 10px}#strip{margin-top:8px}h2{font-size:23px}}
+@media(max-width:560px){#tiles{grid-template-columns:repeat(2,1fr);gap:12px 9px}.tile div{font-size:13px;gap:6px;padding:7px 2px 1px}.icon{display:none}h1{font-size:21px}.hint{display:none}#sceneNav{gap:6px}#sceneNav button{padding:6px 9px}#detailNav{align-items:flex-start}}
+</style></head>
+<body><header><div class="row"><svg width="36" height="34" viewBox="0 0 36 34" fill="none" stroke="#91ddcc" stroke-width="1.8" stroke-linejoin="round"><path d="M2 11 18 3l16 8-16 8zM2 17l16 8 16-8M2 23l16 8 16-8"/></svg><h1>云雾图谱</h1><span class="mark">CLOUD ATLAS</span></div><div id="spec" class="sub"></div></header>
+<main>
+<div id="gallery">
+<nav class="between"><div id="groups" class="tabs"></div><span class="sub">选择一幅正俯视图，查看细节与三维结构</span></nav>
+<div id="tiles"></div></div>
+<div id="detail" hidden>
+<nav id="detailNav" class="between"><div id="sceneNav" class="row"><button id="back">← 图谱</button><button id="prev" aria-label="上一个场景">‹</button><span class="mono" id="count"></span><button id="next" aria-label="下一个场景">›</button><b id="shortname"></b></div><div class="tabs" id="modes"></div></nav>
+<div class="viewer">
+<div><div id="stage"><canvas id="canvas" width="1024" height="1024" aria-label="云雾场景"></canvas><div id="busy">正在绘制…</div></div>
+<div class="between" id="tools"><span class="sub" id="explore"></span><button id="reset">重置视角</button></div><div id="strip"></div></div>
+<aside>
+<section><div class="mark" id="serial"></div><h2 id="name"></h2><p id="guide"></p></section>
+<section><div id="stats"></div><div id="layers"></div><small id="sun"></small></section>
+<section><div id="rotation" hidden>
+<label class="range">旋转<input id="yaw" type="range" min="-180" max="180" value="-25"><output id="yawText"></output></label>
+<label class="range">倾角<input id="tilt" type="range" min="0" max="78" value="53"><output id="tiltText"></output></label>
+<label class="range">高度倍率<input id="height" type="range" min=".5" max="8" step=".5" value="1"><output id="heightText"></output></label></div>
+<label class="range">画面缩放<input id="zoom" type="range" min="1" max="4" step=".05" value="1"><output id="zoomText"></output></label>
+<div id="scale" hidden><div id="legend"></div><div id="ticks" class="between mono"></div></div>
+<p id="explain" class="sub"></p></section>
+<section id="replace"><div class="row top"><label class="file" for="upload" tabindex="0" id="uploadLabel">换本地底图</label><input type="file" id="upload" accept="image/png,image/jpeg,image/webp" hidden><button id="restore" hidden>恢复底图</button></div><small id="local">仅替换详情中的正俯视底图，图片居中裁成正方形，处理全程离线。</small></section>
+<div class="row"><button class="action" id="download">保存当前视图</button><button id="config">导出场景参数</button></div>
+</aside></div></div>
+</main>
+<footer><span>参数化三维消光场　·　可见光近似渲染　·　地形与尺度为场景设定</span><span id="foot" class="mono"></span></footer>
+<script>
+'use strict';
+const data=/*SCENES*/null;
+const $=id=>document.getElementById(id), scenes=data.scenes, first=scenes[0], canvas=$('canvas'), ctx=canvas.getContext('2d');
+const groups=['近地雾霾','积云与胞状云','云幕与云带','多层混合'], names=['正俯视','三维','光学厚度','上行透射率','太阳直射透射率'];
+const pad=x=>String(x).padStart(2,'0'), pct=x=>(100*x).toFixed(1)+'%', clip=(v,a=0,b=1)=>Math.max(a,Math.min(b,v));
+const create=(tag,cls)=>{const el=document.createElement(tag);if(cls)el.className=cls;return el};
+const off=(w,h=w)=>{const c=create('canvas');c.width=w;c.height=h;return c};
+function button(parent,label,fn,cls=''){let b=create('button',cls);b.textContent=label;b.onclick=fn;parent.appendChild(b);return b}
+function load(src){return new Promise((done,fail)=>{const pic=new Image();pic.onload=()=>done(pic);pic.onerror=fail;pic.src=src})}
+function pixels(pic,n=pic.width,h=n){let c=off(n,h),g=c.getContext('2d');g.drawImage(pic,0,0,n,h);return g.getImageData(0,0,n,h)}
+let sel=-1, visible=scenes, pos=0, mode=0, stamp=0, cache=null, ground=null, oldScroll=0, pan=[0,0], grab=null;
+const current=()=>visible[pos];
+$('spec').textContent=scenes.length+' 个场景　/　'+(first.params.width/1000).toFixed(2)+' km × '+(first.params.width/1000).toFixed(2)+' km　/　'+(first.params.width/first.n).toFixed(2)+' m 每像素';
+$('foot').textContent='NADIR  ·  '+first.n+' × '+first.n+'   /   SEED '+first.params.seed;
+function gallery(){
+ visible=scenes.filter(s=>sel<0||s.group===sel);
+ $('groups').replaceChildren();$('tiles').replaceChildren();
+ ['全部',...groups].forEach((g,i)=>{let n=scenes.filter(s=>i===0||s.group===i-1).length;if(n)button($('groups'),g+'  '+n,()=>{sel=i-1;gallery()},sel===i-1?'on':'')});
+ visible.forEach((s,i)=>{
+  const b=button($('tiles'),'',()=>{oldScroll=window.scrollY;mode=0;openScene(i);window.scrollTo(0,0)},'tile');
+  const im=create('img');im.src=s.thumb;im.alt=s.name+'俯视图';b.appendChild(im);
+  const desc=create('div');desc.innerHTML='<span class="mono">'+pad(s.number)+'</span>'+s.name+'<span class="icon">↗</span>';b.appendChild(desc);
+ });
+}
+function openScene(i){
+ pos=(i+visible.length)%visible.length;
+ let s=current();
+ $('gallery').hidden=true;$('detail').hidden=false;
+ $('count').textContent=pad(pos+1)+' / '+pad(visible.length);
+ $('shortname').textContent=$('name').textContent=s.name;
+ $('guide').textContent=s.guide;
+ $('serial').textContent='FIELD '+pad(s.number)+'   /   '+groups[s.group];
+ $('stats').innerHTML=[['平均 τ',s.tauMean.toFixed(2)],['平均上行 T',pct(s.tMean)],['τ > 0.5 面积',pct(s.frac)]].map(([n,v])=>'<div><small>'+n+'</small><strong>'+v+'</strong></div>').join('');
+ $('layers').innerHTML=s.layers.map((l,i)=>'<div>第 '+(i+1)+' 层 · '+l.kind+'<span class="mono">'+l.base+' – '+(l.base+l.depth)+' m</span></div>').join('');
+ $('sun').textContent='太阳高度角 '+s.params.elev+'°　方位角 '+s.params.az+'°';
+ $('strip').replaceChildren();
+ visible.forEach((v,j)=>{let b=button($('strip'),'',()=>openScene(j),pos===j?'on':'');b.title=v.name;let im=create('img');im.src=v.thumb;im.alt=v.name;b.appendChild(im)});
+ $('strip').scrollLeft=Math.max(0,pos*69-$('strip').clientWidth*.47);
+ reset(false);switchMode(mode);
+}
+function back(){
+ stamp++;cache=null;$('detail').hidden=true;$('gallery').hidden=false;window.scrollTo(0,oldScroll)
+}
+$('back').onclick=back;$('prev').onclick=()=>openScene(pos-1);$('next').onclick=()=>openScene(pos+1);
+document.addEventListener('keydown',e=>{
+ if($('detail').hidden)return;
+ if(e.key==='Escape')back();
+ if(e.target.tagName==='INPUT')return;
+ if(e.key==='ArrowRight')openScene(pos+1);if(e.key==='ArrowLeft')openScene(pos-1)
+});
+const palette=[[11,29,44],[23,99,118],[54,173,168],[231,211,126],[255,244,220]];
+async function diagnostics(s,which){
+ const img=await load(s.maps),p=pixels(img),v=p.data;
+ for(let i=0;i<v.length;i+=4){
+  if(which===2){
+   let x=v[i]/255*4,j=Math.min(3,Math.floor(x)),f=x-j;
+   for(let c=0;c<3;c++)v[i+c]=palette[j][c]*(1-f)+palette[j+1][c]*f;
+  }else{let t=v[i+which-2];v[i]=v[i+1]=v[i+2]=t}
+ }
+ const c=off(img.width);c.getContext('2d').putImageData(p,0,0);return c;
+}
+const decode=Array.from({length:256},(_,i)=>i<11?i/3294.6:((i/255+.055)/1.055)**2.4);
+const encode=x=>255*(x<=.0031308?12.92*x:1.055*Math.pow(x,1/2.4)-.055);
+async function nadir(s,other){
+ const pic=await load(s.view);if(!other)return pic;
+ const [orig,gain]=await Promise.all([load(data.clear),load(s.gain)]);
+ const p=pixels(pic),v=p.data,clean=pixels(orig).data,g=pixels(gain).data;
+ for(let i=0;i<v.length;i+=4){
+  for(let j=i;j<i+3;j++)v[j]=encode(clip(decode[v[j]]+g[i]/255*(decode[other.data[j]]-decode[clean[j]])));
+ }
+ const c=off(s.n);c.getContext('2d').putImageData(p,0,0);return c
+}
+
+async function volume(s){
+ const [ground,pack]=await Promise.all([load(s.ground),load(s.stack)]);
+ const a=pixels(pack,pack.width,pack.height).data,N=s.tile,frames=[[0,ground]];
+ s.frames.forEach(([z,r,g,b],j)=>{
+  const layer=off(N),lc=layer.getContext('2d'),rgba=lc.createImageData(N,N),p=rgba.data;
+  const start=(j%4)*N*2+Math.floor(j/4)*N*pack.width;
+  for(let y=0,t=0;y<N;y++){
+   for(let x=0;x<N;x++,t+=4){
+    let q=4*(start+y*pack.width+x),A=a[q]/255;
+    if(A<.03)continue;
+    const lum=1.25*(a[q+4*N]/a[q])**2;
+    p[t]=encode(lum*r);p[t+1]=encode(lum*g);p[t+2]=encode(lum*b);p[t+3]=255*A*A;
+   }
+  }
+  lc.putImageData(rgba,0,0);frames.push([z,layer])
+ });
+ return frames
+}
+function reset(repaint=true){
+ $('zoom').value=1;pan=[0,0];$('yaw').value=-24;$('tilt').value=55;$('height').value=1;
+ if(repaint)draw();
+}
+$('reset').onclick=()=>reset();
+function draw(){
+ if(!cache)return;
+ const n=canvas.width,z=+$('zoom').value;
+ for(let id of ['zoom','tilt','height','yaw'])$(id+'Text').textContent=(+$(id).value).toFixed(id==='zoom'?2:id==='height'?1:0)+(['yaw','tilt'].includes(id)?'°':'×');
+ ctx.fillStyle='#081115';ctx.fillRect(0,0,n,n);
+ ctx.save();ctx.translate(n/2,n/2);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
+ if(mode===1){
+  const phi=+$('yaw').value*Math.PI/180,tilt=+$('tilt').value*Math.PI/180,f=+$('height').value/current().params.width;
+  const c=Math.cos(tilt),si=Math.sin(tilt),rad=Math.abs(Math.cos(phi))+Math.abs(Math.sin(phi));
+  const h=cache[cache.length-1][0]*f*si,side=.94*z*n/Math.max(rad,rad*c+h);
+  for(const [alt,frame] of cache){
+   ctx.save();ctx.translate(0,side*(h/2-alt*f*si));ctx.scale(1,c);ctx.rotate(phi);
+   ctx.drawImage(frame,-side/2,-side/2,side,side);ctx.restore();
+  }
+ }else{
+  const d=n*z,lim=(z-1)/2;pan=pan.map(x=>clip(x,-lim,lim));
+  ctx.drawImage(cache,-d/2+pan[0]*n,-d/2+pan[1]*n,d,d)
+ }
+ ctx.restore()
+}
+async function switchMode(m){
+ const ticket=++stamp;mode=m;const s=current();
+ $('modes').replaceChildren();names.forEach((label,i)=>button($('modes'),label,()=>switchMode(i),m===i?'on':''));
+ $('rotation').hidden=m!==1;$('replace').hidden=m!==0;$('scale').hidden=m<2;
+ $('explore').textContent=m===1?'拖动旋转，滚轮缩放。高度倍率默认 1×。':'滚轮缩放，放大后拖动平移。方向键切换场景。';
+ $('explain').textContent=[
+  ground?'本地底图按线性颜色近似重合成，原有光学场不变。':'按高度积分散射和地表贡献。默认向下垂直观测，图上方为模拟北向。',
+  '按真实高度排列的降采样切片。采用原场景底图和预计算光照，仅供观察空间结构。',
+  '垂直光学厚度 τ 的对数色阶。亮色表示遮挡更强，超过 20 的部分用同一颜色表示。',
+  '垂直直射透射率 exp(−τ)。黑色代表强遮挡，白色代表直射光通过。',
+  '从地面沿太阳方向积分。黑色标出直射光被遮挡的位置，域外按晴空处理。'
+ ][m];
+ $('legend').style.background=m===2?'linear-gradient(90deg,#0b1d2c,#176376,#36ada8,#e7d37e,#fff4dc)':'linear-gradient(90deg,#000,#fff)';
+ $('ticks').innerHTML=(m===2?['0','1.14','3.58','8.81','20+']:['0','0.25','0.5','0.75','1']).map(t=>'<span>'+t+'</span>').join('');
+ $('restore').hidden=!ground;
+ $('busy').hidden=false;$('busy').textContent='正在绘制…';$('download').disabled=true;
+ cache=null;
+ try{
+  const result=await (m===0?nadir(s,ground):m===1?volume(s):diagnostics(s,m));
+  if(stamp!==ticket)return;
+  canvas.width=canvas.height=m===1?1100:result.width;
+  cache=result;draw();$('busy').hidden=true;$('download').disabled=false;
+ }catch(e){if(stamp===ticket)$('busy').textContent='无法显示，请在本地浏览器中重新打开。'; console.error(e)}
+}
+for(let id of ['zoom','yaw','tilt','height'])$(id).oninput=draw;
+canvas.addEventListener('pointerdown',e=>{
+ if(!cache)return;
+ canvas.setPointerCapture(e.pointerId);
+ grab=[e.clientX,e.clientY,Number($('yaw').value),Number($('tilt').value),...pan]
+});
+canvas.addEventListener('pointermove',e=>{
+ if(!grab)return;
+ const dx=(e.clientX-grab[0])/canvas.clientWidth,dy=(e.clientY-grab[1])/canvas.clientHeight;
+ if(mode===1){
+  $('yaw').value=((grab[2]+dx*260+540)%360)-180;
+  $('tilt').value=clip(grab[3]+dy*94,0,78)
+ }else{pan=[grab[4]+dx,grab[5]+dy]}
+ draw()
+});
+for(let evt of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(evt,()=>{grab=null});
+canvas.addEventListener('wheel',e=>{e.preventDefault();$('zoom').value=clip(+$('zoom').value+(e.deltaY>0?-.15:.15),1,4);draw()},{passive:false});
+$('uploadLabel').onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();$('upload').click()}};
+$('upload').onchange=async function(){
+ const file=this.files[0];if(!file)return;
+ const url=URL.createObjectURL(file);
+ try{
+  const pic=await load(url),L=Math.min(pic.width,pic.height),n=first.n;
+  const c=off(n),g=c.getContext('2d');g.drawImage(pic,(pic.width-L)/2,(pic.height-L)/2,L,L,0,0,n,n);
+  ground=g.getImageData(0,0,n,n);$('local').textContent='已载入 '+file.name+'。替换对所有场景的正俯视详情生效。';
+  if(!$('detail').hidden&&mode===0)switchMode(0)
+ }catch(e){$('local').textContent='无法解码，请改用 PNG、JPEG 或 WebP。'}
+ finally{URL.revokeObjectURL(url);this.value=''}
+};
+$('restore').onclick=()=>{ground=null;$('local').textContent='已恢复原始底图。';switchMode(0)};
+function save(blob,suffix){
+ const link=create('a');link.href=URL.createObjectURL(blob);link.download=current().key+'_'+suffix;
+ document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),30000)
+}
+$('download').onclick=()=>{if(cache){const title=names[mode]+'.png';canvas.toBlob(b=>save(b,title),'image/png')}};
+$('config').onclick=()=>{
+ const {key,name,number,params,layers,n,tauMean,tMean,frac}=current();
+ const spec={key,name,number,params,layers,n,tauMean,tMean,frac,localGround:!!ground,mode:names[mode]};
+ save(new Blob([JSON.stringify(spec,null,2)],{type:'application/json'}),'scene.json');
+};
+gallery();
+</script></body></html>

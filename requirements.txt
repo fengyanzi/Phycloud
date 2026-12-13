@@ -1,0 +1,5 @@
+# 先按 README.md 安装 PyTorch，再安装本文件。
+# 不要把 torch 写进这里，否则 pip 可能换成和显卡不匹配的版本。
+numpy==2.2.6
+pillow==10.4.0
+tqdm>=4.66

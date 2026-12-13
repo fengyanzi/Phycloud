@@ -1,0 +1,88 @@
+{
+  "standard": {
+    "seed": 2035,
+    "roll": true,
+    "amount": 0.5,
+    "shape_zyx": [
+      40,
+      576,
+      768
+    ],
+    "sun_elevation_azimuth_deg": [
+      38.0,
+      335.0
+    ],
+    "fraction_tau_gt_0.5": 0.15685130931712962,
+    "mean_tau": 0.9996012284786273,
+    "peak_spacing_m": 2304.0,
+    "prescribed_bin": 4,
+    "prescribed_power_fraction": 0.5529626931876789,
+    "height_valid_fraction": 0.20793095341435186,
+    "envelope_m_p10_p50_p90": [
+      32.0,
+      208.0,
+      448.0
+    ],
+    "max_beer_error": 4.660732932926237e-08,
+    "viewer_quantization_tau_mae": 0.001166071742773056,
+    "files_sha256": {
+      "CloudStreets_3D.html": "9c64789aa8f5416700bd22c1df6e9247b2fad2ac156d2e4587933db7742a8081",
+      "streets.npz": "8cd4c49f054ce839e00aeb08566982fa8a7ab7f3ce951c9d48373e99b3fd0d1d",
+      "direct_labels.npz": "fe083c765198952d40842c4d215d09a0a6c72a8488828f214ee0faaeb22349cd"
+    }
+  },
+  "no_roll": {
+    "seed": 2035,
+    "roll": false,
+    "amount": 0.5,
+    "shape_zyx": [
+      40,
+      576,
+      768
+    ],
+    "sun_elevation_azimuth_deg": [
+      38.0,
+      335.0
+    ],
+    "fraction_tau_gt_0.5": 0.33998164424189814,
+    "mean_tau": 2.731354983516735,
+    "peak_spacing_m": 4608.0,
+    "prescribed_bin": 4,
+    "prescribed_power_fraction": 0.04455245843143346,
+    "height_valid_fraction": 0.4298683449074074,
+    "envelope_m_p10_p50_p90": [
+      48.0,
+      256.0,
+      496.0
+    ],
+    "max_beer_error": 4.6582475654588507e-08,
+    "viewer_quantization_tau_mae": 0.0032539640087634325
+  },
+  "no_roll_zero": {
+    "seed": 2035,
+    "roll": false,
+    "amount": 0.0,
+    "shape_zyx": [
+      40,
+      576,
+      768
+    ],
+    "sun_elevation_azimuth_deg": [
+      38.0,
+      335.0
+    ],
+    "fraction_tau_gt_0.5": 0.22271728515625,
+    "mean_tau": 1.396133719450832,
+    "peak_spacing_m": 4608.0,
+    "prescribed_bin": 4,
+    "prescribed_power_fraction": 0.04604651320417587,
+    "height_valid_fraction": 0.3006523980034722,
+    "envelope_m_p10_p50_p90": [
+      32.0,
+      224.0,
+      464.0
+    ],
+    "max_beer_error": 4.636663264445673e-08,
+    "viewer_quantization_tau_mae": 0.0017030994640663266
+  }
+}
