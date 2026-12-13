@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
+from .config import CONVECTIVE_KINDS, GROUND_FOG_KINDS
 
 
 class Weather:
@@ -33,8 +34,8 @@ class Weather:
             * 1.16
         )
 
-    def cells(self, u, v, scale, channel):
-        """Voronoi competition only locates moisture convergence, not opacity."""
+    def _cell_distances(self, u, v, scale, channel):
+        """Return (d1, gap) Voronoi distances in world units without allocating global grids."""
         u, v = u / scale + self.phase[channel][0], v / scale + self.phase[channel][1]
         x, y = u.floor().long(), v.floor().long()
         d1 = torch.full_like(u, 10.0)
@@ -46,8 +47,13 @@ class Weather:
                 dy = v - y - j - 0.5 - 0.46 * torch.erf(self.tiles[(channel + 1) % 8, iy, ix] * 0.707)
                 d = dx.square() + dy.square()
                 d2, d1 = torch.minimum(d2, torch.maximum(d1, d)), torch.minimum(d1, d)
-        gap = d2.sqrt() - d1.sqrt()
-        return 1.1 - 1.75 * d1.sqrt() - 1.22 * torch.exp(-gap * 9.0)
+        r1 = d1.sqrt()
+        return r1, d2.sqrt() - r1
+
+    def cells(self, u, v, scale, channel):
+        """Voronoi competition only locates moisture convergence, not opacity."""
+        r1, gap = self._cell_distances(u, v, scale, channel)
+        return 1.1 - 1.75 * r1 - 1.22 * torch.exp(-gap * 9.0)
 
     def drivers(self, p, x, y):
         """Mesoscale moist sector, thermal convergence, turbulence, wind perturbation."""
@@ -60,7 +66,7 @@ class Weather:
         drift = p.base * 0.14
         broad = n(x - c * drift, y - s * drift, 760 * sc, 0, 1.35)
         broad = 0.78 * broad + 0.47 * n(x, y, 335 * sc, 1, 1.8, 0.24)
-        h = 16 if p.kind not in ("veil", "thin", "cirrus") else 44
+        h = 16 if p.kind not in ("veil", "thin", "cirrus", "ribbon", "waves") else 44
         dx = n(x, y, 0.78 * r, h, 1.38) + 0.35 * n(x, y, 0.24 * r, h + 1, 1.0, 0.6)
         dy = n(x, y, 0.93 * r, h + 2, 1.25) + 0.36 * n(x, y, 0.26 * r, h + 3, 1.0, -0.71)
         bend = 0.114 if p.kind == "cellular" else 0.196
@@ -71,6 +77,7 @@ class Weather:
         local = n(X, Y, 0.54 * r, h + 8, p.aspect, p.turn)
         moist = 0.68 * broad + 0.50 * patch
         lift = 0.56 * patch + 0.70 * local + 0.25 * curl
+
         if p.kind in ("cellular", "floccus", "stratus", "thin", "veil", "streets"):
             u = (c * X + s * Y) / p.aspect
             v = c * Y - s * X
@@ -92,7 +99,82 @@ class Weather:
             else:
                 moist = 0.79 * moist + 0.25 * lanes + (0.14 if p.kind == "veil" else 0.27) * cells
                 lift = 0.48 * lift + 0.43 * cells + 0.2 * lanes
-        if p.kind == "cirrus":
+        elif p.kind == "open_cell":
+            # Open-cell mesoscale convection: broken rings of puffy cumulus turrets
+            # clustered along broader curved cell walls with clear subsiding interiors.
+            u = (c * X + s * Y) / p.aspect
+            v = c * Y - s * X
+            _, gap = self._cell_distances(u, v, 2.35 * r, 74)
+            wall_w = 0.24 + 0.06 * torch.sigmoid(broad)
+            wall = torch.exp(-((gap / wall_w).clamp_min(0.0)) ** 1.45)
+            turret = self.cells(u + 0.14 * r * curl, v, 0.44 * r, 77)
+            sub_turret = self.cells(u, v + 0.12 * r * dx, 0.24 * r, 79)
+            bead = 0.62 * turret + 0.38 * sub_turret + 0.34 * local
+            moist = 0.36 * moist + 1.12 * wall + 0.42 * bead - 0.56
+            lift = 0.25 * patch + 1.05 * wall + 0.88 * bead - 0.46 + 0.24 * curl
+        elif p.kind == "waves":
+            # Gravity-wave train with local phase meander and moisture envelope.
+            u = c * x + s * y
+            v = c * y - s * x
+            wv = v + 0.32 * r * dy + 0.12 * r * curl
+            wavelength = 2.65 * r
+            phase = (
+                2.0
+                * math.pi
+                * (
+                    wv / wavelength
+                    + 0.36 * torch.sin(u / (6.4 * r) + self.phase[66][0] * 0.05)
+                    + 0.24 * torch.sin(wv / (4.4 * r) + self.phase[67][0] * 0.05)
+                )
+            )
+            crest = torch.cos(phase)
+            envelope = torch.sigmoid(0.95 * broad + 0.55 * patch + 0.35)
+            moist = 0.45 * moist + envelope * (1.08 * crest + 0.24 * local) - 0.22
+            lift = envelope * (1.15 * crest + 0.26 * curl) + 0.18 * patch
+        elif p.kind == "ribbon":
+            u = c * x + s * y
+            v = c * y - s * x
+            band = torch.cos((v + 0.85 * r * dy) / (4.6 * r) + self.phase[68][0] * 0.05)
+            wisp = n(X, Y, 0.72 * r, h + 9, 3.2, p.turn)
+            moist = 0.62 * moist + 0.78 * band + 0.30 * wisp - 0.16
+            lift = 0.42 * band + 0.44 * wisp + 0.28 * curl
+        elif p.kind == "mist":
+            # Soft patchy ground mist with feathered clear-sky transitions.
+            wisp = n(X, Y, 1.35 * r, h + 9, 2.5, p.turn)
+            fine_w = n(X, Y, 0.45 * r, h + 10, 2.0, p.turn + 0.18)
+            moist = 0.62 * broad + 0.42 * patch + 0.36 * wisp + 0.16 * fine_w
+            lift = 0.28 * patch + 0.34 * wisp + 0.16 * curl
+        elif p.kind == "advection":
+            # Windward coastal fog bank breaking into feathered leeward low-fog plumes.
+            u = c * x + s * y
+            v = c * y - s * x
+            front = 0.26 * u - 0.82 * v + 1.45 * r * broad + 0.65 * r * dx
+            bank = torch.tanh(front / (2.35 * r))
+            plumes = n(X, Y, 1.25 * r, h + 9, 4.1, p.turn)
+            streaks = n(X, Y, 0.42 * r, h + 10, 3.5, p.turn - 0.12)
+            moist = 0.88 * bank + 0.48 * plumes + 0.22 * streaks + 0.22 * patch
+            lift = 0.48 * plumes + 0.34 * local + 0.18 * curl
+        elif p.kind == "valley":
+            # Idealized meandering main valley and tributaries in world metres.
+            u = c * x + s * y + 0.36 * r * dx
+            v = c * y - s * x
+            scale_v = 1100.0 * sc
+            bed = v - 0.78 * scale_v * torch.sin(u / (1.35 * scale_v) + 0.65) - 0.48 * scale_v * torch.sin(
+                u / (0.64 * scale_v)
+            ) - 0.32 * r * dy
+            width = (0.52 + 0.18 * torch.tanh(broad + 0.4 * patch)) * scale_v
+            basin = torch.exp(-0.5 * (bed / width).square())
+            for offset_u, sign_d in ((-2.2, 1.0), (-0.45, -1.0), (1.65, 1.0)):
+                pu = u - offset_u * scale_v
+                dy_t = sign_d * (0.92 * pu + 0.28 * scale_v * torch.sin(pu / (0.48 * scale_v)) + 0.24 * r * dx)
+                gate_l = torch.sigmoid((pu + 0.25 * scale_v) / (0.22 * scale_v))
+                gate_r = torch.sigmoid((3.1 * scale_v - pu) / (0.35 * scale_v))
+                tongue = gate_l * gate_r * torch.exp(-0.5 * ((bed - dy_t) / (0.66 * width)).square())
+                basin = torch.maximum(basin, 0.88 * tongue)
+            wisp = n(X, Y, 0.65 * r, h + 9, 2.4, p.turn)
+            moist = 1.52 * basin * (0.86 + 0.24 * broad + 0.16 * wisp) - 0.68 + 0.18 * patch
+            lift = 0.58 * basin + 0.25 * local + 0.14 * curl
+        elif p.kind == "cirrus":
             # Thin strands advected along the upper-wind direction.
             across = n(x, y, 2.4 * r, 60, 1.6, p.turn)
             X, Y = x - s * 0.53 * r * across, y + c * 0.53 * r * across
@@ -150,8 +232,8 @@ def evolve(weather, p, x, y, ds):
         shape = torch.exp(-2.8 * f)
         return aod * (shape / shape.mean()) / p.depth
     ice = p.kind == "cirrus"
-    fog = p.kind == "fog"
-    deep = p.kind in ("heads", "cumulus", "streets", "cellular")
+    fog = p.kind in GROUND_FOG_KINDS
+    deep = p.kind in CONVECTIVE_KINDS
     a = weather.angle + p.turn
     c, s = math.cos(a), math.sin(a)
     dz = p.depth / n
@@ -174,12 +256,15 @@ def evolve(weather, p, x, y, ds):
         top = 0.22 + 0.54 * torch.sigmoid(3.5 * (instability - 0.96))
         source = 0.72 * m + 0.91 * lift + 0.18 * rough
         profile = -0.12 - 5.0 * (f - top).clamp_min(0.0) - 4.1 * (0.18 - f).clamp_min(0.0)
-    elif p.kind == "veil":
+    elif p.kind in ("veil", "ribbon"):
         source = 0.65 * m + 0.23 * lift + 0.12 * rough
         profile = 0.34 - 2.0 * (f - 0.46).square()
     elif fog:
         source = 1.12 * m + 0.30 * lift + 0.075 * rough
-        profile = 0.38 - 1.85 * f
+        profile = (0.32 if p.kind == "mist" else 0.38) - 1.85 * f
+    elif p.kind == "waves":
+        source = 0.88 * m + 0.64 * lift + 0.14 * rough
+        profile = 0.18 - 3.1 * (f - 0.45).square()
     else:
         source = 0.9 * m + 0.55 * lift + 0.16 * rough
         profile = 0.13 - 2.8 * (f - 0.42).square()
@@ -187,16 +272,26 @@ def evolve(weather, p, x, y, ds):
     forcing = p.bias + source + 1.52 * (amount - 0.5) + profile + 0.13 * swirl
     amp = {
         "fog": 0.118,
+        "mist": 0.036,
+        "advection": 0.068,
+        "valley": 0.058,
         "thin": 0.205,
         "veil": 0.125,
+        "ribbon": 0.165,
+        "waves": 0.275,
         "cirrus": 0.052,
         "floccus": 0.28,
         "stratus": 0.38,
         "wispy": 0.215,
         "cellular": 0.245,
+        "open_cell": 0.42,
     }.get(p.kind, 0.43)
     if p.kind == "cellular":
         forcing = forcing + 1.70 * (instability - 1.62).clamp_min(0.0)
+    # Soft sub-saturation condensation tail for translucent ground mist/valley/advection
+    # avoids harsh opaque white edges while preserving 3D moist advection.
+    if p.kind in ("mist", "advection", "valley"):
+        forcing = 0.42 * F.softplus((forcing + 0.35) / 0.42) - 0.18
     # Dry air at the inversion entrains into cloud edges.
     forcing = forcing - (f - 0.84).clamp_min(0.0) * 6.5
     vap = (saturation(env, pressure, ice) + amp * forcing).clamp_min(0.0)

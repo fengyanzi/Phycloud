@@ -44,3 +44,15 @@ python -m street3d.labels --volume output/seed2036/streets.npz
 - [NASA Earth Observatory · Cloud Streets Trace Cold Coastal Winds](https://science.nasa.gov/earth/earth-observatory/cloud-streets-trace-cold-coastal-winds-87524/) 描述海面上空沿风排列的云街与上升气流。
 - [Journal of the Atmospheric Sciences · Estimating the Orientation and Spacing of Midlatitude Linear Convective Boundary Layer Features](https://journals.ametsoc.org/view/journals/atsc/69/1/jas-d-11-070.1.xml) 讨论条带间距、方向与边界层结构。
 - [GPU Gems · Volume Rendering Techniques](https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-39-volume-rendering-techniques) 介绍三维体纹理采样和光学合成。
+
+
+## v6 扩展更新
+
+- **多云型与多层三维构建**：`street3d.build` 新增 `--type`（支持 `streets`、`cumulus`、`open_cell`、`cellular_cumulus`、`waves`、`mist`、`fog`、`advection`、`valley`、`veil_cumulus` 及 `+` 自定义组合）与 `--ground-image`（可选嵌入遥感底图并在查看器中切换）。
+- **形态重构与解耦消融**：云底采用平整微起伏 LCL 过渡，结合两尺度水平支撑与随高度收窄的 3D 夹卷稀释，改善小热泡柱状感；卷轴先验拆分为独立参数 `--roll-amp`、`--roll-bias`、`--roll-shift`、`--intermittency`，并支持 `--target-fraction` 自动对齐覆盖率做干净消融。
+- **元数据驱动查看器**：`volume.glsl`、`app.js` 与 `viewer.html` 全面改为从 `scene` 元数据读取域尺寸、留边与高度刻度，并新增 1×–5× 垂直比例滑块以便观察近地薄雾结构。`labels.py` 自检已兼容任意 `dx != dz` 网格。
+
+```powershell
+python -m street3d.build --type open_cell --seed 2035 --ground-image examples/clear/j4c7_0.png --out output/v6_open_cell
+python -m street3d.build --type streets --no-roll --target-fraction 0.17 --seed 2035 --out output/v6_noroll
+```

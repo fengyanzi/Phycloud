@@ -1,11 +1,15 @@
 'use strict';
 const $=id=>document.getElementById(id), canvas=$('sky'), main=document.querySelector('main');
 const {nx,ny,nz,dx,dz,scale}=scene, N=nx*ny, rad=Math.PI/180;
-let gl,prog,field,lights,shade,activeSun,activeGain,worker,busy=false,desired=null;
+const lxKm=scene.lx/1000, lyKm=scene.ly/1000, baseKm=scene.base/1000, topKm=(scene.base+scene.depth)/1000;
+const padCells=Math.min(512,Math.max(64,Math.ceil((scene.base+scene.depth)/Math.tan(10*rad)/dx)+8));
+const padKm=padCells*dx/1000;
+let gl,prog,field,lights,shade,groundTex,hasGround=false,activeSun,activeGain,worker,busy=false,desired=null;
 const u={}, clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), add=(a,b,k=1)=>a.map((x,i)=>x+b[i]*k);
 let camera,cut=false,ready=false,drawID=0,highTimer,noticeTimer,sliderTimer;
 const projectedX=()=>((+$('pos').value+.5)*dx-scene.lx/2)/1000;
 const beta=i=>scale*(field[i]/255)**2;
+const vertScale=()=>+($('vscale')?.value||100)/100;
 function note(s){
   $('notice').textContent=s; $('notice').hidden=false;
   clearTimeout(noticeTimer); noticeTimer=setTimeout(()=>$('notice').hidden=true,2900);
@@ -14,7 +18,7 @@ function failure(e){
   $('loading').hidden=false;$('progress').textContent=e.message||e;
   console.error(e);
 }
-function makeTexture(index,is3D,internal,format,data,repeat=false){
+function makeTexture(index,is3D,internal,format,data,repeat=false,w2=0,h2=0){
   const target=is3D?gl.TEXTURE_3D:gl.TEXTURE_2D;
   const tex=gl.createTexture();
   gl.activeTexture(gl.TEXTURE0+index); gl.bindTexture(target,tex);
@@ -24,7 +28,7 @@ function makeTexture(index,is3D,internal,format,data,repeat=false){
     gl.texParameteri(target,axis,repeat?gl.REPEAT:gl.CLAMP_TO_EDGE);
   }
   if(is3D)gl.texImage3D(target,0,internal,nx,ny,nz,0,format,gl.UNSIGNED_BYTE,data);
-  else gl.texImage2D(target,0,internal,repeat?256:nx+480,repeat?256:ny+480,0,format,gl.UNSIGNED_BYTE,data);
+  else gl.texImage2D(target,0,internal,w2||(repeat?256:nx+2*padCells),h2||(repeat?256:ny+2*padCells),0,format,gl.UNSIGNED_BYTE,data);
   if(repeat)gl.generateMipmap(target);
   return tex;
 }
@@ -43,9 +47,9 @@ function setup(){
   gl.linkProgram(prog);
   if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
-  for(const key of 'res eye forwardDir rightDir upDir sun gain ortho quality slicePos scale shadow gridOn heat cut'.split(' '))
+  for(const key of 'res eye forwardDir rightDir upDir sun uLow uHigh uTint uPadKm uVertScale gain ortho quality slicePos scale shadow gridOn heat cut detail useGround isFog'.split(' '))
     u[key]=gl.getUniformLocation(prog,key);
-  ['uField','uLit','uShade','uWaves'].forEach((k,i)=>gl.uniform1i(gl.getUniformLocation(prog,k),i));
+  ['uField','uLit','uShade','uWaves','uDetail','uGround'].forEach((k,i)=>gl.uniform1i(gl.getUniformLocation(prog,k),i));
   gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
   makeTexture(0,true,gl.R8,gl.RED,field);
   lights=makeTexture(1,true,gl.RG8,gl.RG,null);
@@ -54,9 +58,6 @@ function setup(){
   let s=scene.seed;
   for(let i=0;i<randoms.length;i++){s=(Math.imul(1664525,s)+1013904223)>>>0;randoms[i]=s>>>24;}
   makeTexture(3,false,gl.RG8,gl.RG,randoms,true);
-  // Independent periodic 3D texture, used only to shade the sub-grid interface.
-  gl.uniform1i(gl.getUniformLocation(prog,'uDetail'),4);
-  gl.uniform1i(gl.getUniformLocation(prog,'detail'),1);
   gl.activeTexture(gl.TEXTURE4);
   gl.bindTexture(gl.TEXTURE_3D,gl.createTexture());
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
@@ -64,18 +65,29 @@ function setup(){
   const detailData=new Uint8Array(64*64*64*2);
   for(let i=0;i<detailData.length;i++){s=(Math.imul(1664525,s)+1013904223)>>>0;detailData[i]=s>>>24;}
   gl.texImage3D(gl.TEXTURE_3D,0,gl.RG8,64,64,64,0,gl.RG,gl.UNSIGNED_BYTE,detailData);
+  groundTex=makeTexture(5,false,gl.RGBA8,gl.RGBA,new Uint8Array([12,48,74,255]),false,1,1);
+  const groundData=$('groundData')?.textContent?.trim();
+  if(groundData){
+    const img=new Image();
+    img.onload=()=>{
+      gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,groundTex);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+      hasGround=true;
+      if($('groundToggle')){$('groundToggle').disabled=false;$('groundToggle').checked=true;}
+      requestDraw();
+    };
+    img.src='data:image/jpeg;base64,'+groundData;
+  }
   canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();failure(Error('显卡资源已释放，请刷新页面。'));});
 }
-// Sweep the light field once per sun/density change. Work in optical depth.
-// A separate worker keeps camera movement responsive during a light update.
 function lightWorker(){
-  let data,meta;
+  let data,meta,pad;
   self.onmessage=({data:msg})=>{
-    if(msg.field){data=msg.field;meta=msg.scene;return;}
+    if(msg.field){data=msg.field;meta=msg.scene;pad=msg.padCells;return;}
     const {sun,gain}=msg,{nx,ny,nz,dx,dz,scale}=meta,n=nx*ny;
     const a=sun[0]*dz/(sun[2]*dx),b=sun[1]*dz/(sun[2]*dx);
     const ix=Math.floor(a),iy=Math.floor(b),fx=a-ix,fy=b-iy;
-    const mw=nx+480,mh=ny+480;
+    const mw=nx+2*pad,mh=ny+2*pad;
     const lit=new Uint8Array(n*nz*2),mask=new Uint8Array(mw*mh),vertical=new Float32Array(n);
     const ground=new Float32Array(mw*mh);
     let prev=new Float32Array(n),next=new Float32Array(n);
@@ -83,7 +95,7 @@ function lightWorker(){
     for(let i=0;i<256;i++)lut[i]=scale*(i/255)**2*gain*dz;
     const inv=1/sun[2];
     for(let z=nz-1;z>=0;--z){
-      const ox=240-(z+.5)*a,oy=240-(z+.5)*b;
+      const ox=pad-(z+.5)*a,oy=pad-(z+.5)*b;
       const X=Math.floor(ox),Y=Math.floor(oy),fxg=ox-X,fyg=oy-Y;
       const xy=X+Y*mw;
       for(let y=0;y<ny;y++){
@@ -96,11 +108,11 @@ function lightWorker(){
           }
           const d=lut[data[i]];
           if(d>0){
-            // Splat each level into a padded projection domain. At a sun
-            // elevation of 10 degrees the largest offset is < 228 cells.
             const jg=xy+x+y*mw,slant=d*inv;
-            ground[jg]+=slant*(1-fxg)*(1-fyg);ground[jg+1]+=slant*fxg*(1-fyg);
-            ground[jg+mw]+=slant*(1-fxg)*fyg;ground[jg+mw+1]+=slant*fxg*fyg;
+            if(jg>=0&&jg+mw+1<ground.length){
+              ground[jg]+=slant*(1-fxg)*(1-fyg);ground[jg+1]+=slant*fxg*(1-fyg);
+              ground[jg+mw]+=slant*(1-fxg)*fyg;ground[jg+mw+1]+=slant*fxg*fyg;
+            }
             lit[2*i]=Math.round(255*Math.exp(-.48*(tau+.5*d*inv)));
             lit[2*i+1]=Math.round(255*Math.exp(-.26*(vertical[k]+.5*d)));
           }else{
@@ -131,15 +143,19 @@ function installLight({data:{lit,mask,sun,gain}}){
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,lights);
   gl.texSubImage3D(gl.TEXTURE_3D,0,0,0,0,nx,ny,nz,gl.RG,gl.UNSIGNED_BYTE,lit);
   gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,shade);
-  gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,nx+480,ny+480,gl.RED,gl.UNSIGNED_BYTE,mask);
+  gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,nx+2*padCells,ny+2*padCells,gl.RED,gl.UNSIGNED_BYTE,mask);
   busy=false;ready=true;draw(false);$('loading').hidden=true;runLight();
 }
 function preset(id){
   const ar=canvas.clientWidth/canvas.clientHeight;
+  const span=Math.max(lxKm,lyKm), midZ=.5*(baseKm+topKm)*vertScale();
   const [yaw,pitch,d,t]={
-    oblique:[22,25,9.45,[-.9,-.14,.77]], top:[90,90,Math.max(5.15,6.55/ar)/.397,[0,0,.78]],
-    along:[0,6.5,8.8,[0,0,.74]],side:[90,9,7.9,[0,0,.72]],base:[8,-8,4.72,[0,1.03,.73]],
-    near:[39,15,2.7,[1.6,1.2,.77]]
+    oblique:[22,25,span*.77,[-lxKm*.07,-lyKm*.015,midZ]],
+    top:[90,90,Math.max(lyKm*.56,lxKm*.53/ar)/.397,[0,0,midZ]],
+    along:[0,6.5,span*.72,[0,0,midZ]],
+    side:[90,9,span*.64,[0,0,midZ]],
+    base:[8,baseKm>0.1?-8:8,span*.38,[0,lyKm*.11,midZ]],
+    near:[39,15,span*.22,[lxKm*.13,lyKm*.13,midZ]]
   }[id];
   camera={yaw,pitch,d,t,top:id==='top'};
   document.querySelectorAll('[data-cam]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cam===id));
@@ -158,14 +174,23 @@ function draw(low){
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
   gl.viewport(0,0,w,h);
   const {f,r,up,eye}=basis();
+  const vs=vertScale();
   gl.uniform2f(u.res,w,h);gl.uniform3fv(u.eye,eye);
   gl.uniform3fv(u.forwardDir,f);gl.uniform3fv(u.rightDir,r);gl.uniform3fv(u.upDir,up);
-  gl.uniform3fv(u.sun,activeSun);gl.uniform1f(u.ortho,camera.top?camera.d*.397:0);
+  gl.uniform3fv(u.sun,activeSun);
+  gl.uniform3f(u.uLow,-lxKm/2,-lyKm/2,baseKm);
+  gl.uniform3f(u.uHigh,lxKm/2,lyKm/2,topKm);
+  const tint=scene.tint||[1,1,1];
+  gl.uniform3f(u.uTint,tint[0],tint[1],tint[2]);
+  gl.uniform1f(u.uPadKm,padKm);gl.uniform1f(u.uVertScale,vs);
+  gl.uniform1f(u.ortho,camera.top?camera.d*.397:0);
   gl.uniform1f(u.gain,activeGain);gl.uniform1f(u.scale,scale);
   gl.uniform1f(u.quality,low?2.25:.85);gl.uniform1f(u.slicePos,projectedX());
   gl.uniform1i(u.gridOn,$('grid').checked);gl.uniform1i(u.shadow,$('shadow').checked);
   gl.uniform1i(u.heat,$('heat').checked);gl.uniform1i(u.cut,cut);
-  gl.uniform1i(gl.getUniformLocation(prog,'detail'),$('detail').checked&&!$('heat').checked&&!cut);
+  gl.uniform1i(u.useGround,hasGround&&$('groundToggle')?.checked);
+  gl.uniform1i(u.isFog,!!scene.isFog);
+  gl.uniform1i(u.detail,$('detail').checked&&!$('heat').checked&&!cut);
   gl.drawArrays(gl.TRIANGLES,0,3);
   $('camera').textContent=(camera.top?'正交俯视':'俯角 '+camera.pitch.toFixed(1)+'°')+'　视距 '+camera.d.toFixed(2)+' km';
 }
@@ -177,16 +202,17 @@ function requestDraw(low=false){
   if(low)highTimer=setTimeout(()=>requestDraw(),170);
 }
 function cameraUpdate(){
-  camera.t[0]=clamp(camera.t[0],-6.1,6.1);camera.t[1]=clamp(camera.t[1],-4.6,4.6);
-  camera.t[2]=clamp(camera.t[2],.18,1.16);
-  camera.d=clamp(camera.d,.18,Math.max(27,18*canvas.clientHeight/canvas.clientWidth));
-  const min=Math.asin(clamp((.038-camera.t[2])/camera.d,-1,0))/rad;
+  const vs=vertScale();
+  camera.t[0]=clamp(camera.t[0],-lxKm*.5,lxKm*.5);camera.t[1]=clamp(camera.t[1],-lyKm*.5,lyKm*.5);
+  camera.t[2]=clamp(camera.t[2],Math.max(.05,baseKm*vs*.3),Math.max(1.2,topKm*vs*1.15));
+  camera.d=clamp(camera.d,.18,Math.max(27,Math.max(lxKm,lyKm)*2.2*canvas.clientHeight/canvas.clientWidth));
+  const min=Math.asin(clamp((.03-camera.t[2])/camera.d,-1,0))/rad;
   camera.pitch=clamp(camera.pitch,min,90);
   requestDraw(true);
 }
 function zoom(f){camera.d*=f;cameraUpdate();}
 function focus(e){
-  const rect=canvas.getBoundingClientRect(),{eye,f,r,up}=basis();
+  const rect=canvas.getBoundingClientRect(),{eye,f,r,up}=basis(),vs=vertScale();
   const sx=(2*(e.clientX-rect.left)-rect.width)/rect.height,sy=1-2*(e.clientY-rect.top)/rect.height;
   const side=add(r.map(a=>a*sx),up,sy);
   const origin=camera.top?add(eye,side,.397*camera.d):eye;
@@ -194,7 +220,7 @@ function focus(e){
   let pt=null;
   for(let d=.05;d<camera.d+16;d+=.012){
     const p=add(origin,ray,d);
-    const x=Math.floor((1000*p[0]+scene.lx/2)/dx),y=Math.floor((1000*p[1]+scene.ly/2)/dx),z=Math.floor((1000*p[2]-scene.base)/dz);
+    const x=Math.floor((1000*p[0]+scene.lx/2)/dx),y=Math.floor((1000*p[1]+scene.ly/2)/dx),z=Math.floor((1000*p[2]/vs-scene.base)/dz);
     if(cut&&(eye[0]-projectedX())*(p[0]-projectedX())>0)continue;
     if(x>=0&&x<nx&&y>=0&&y<ny&&z>=0&&z<nz&&beta(z*N+y*nx+x)>.0015){pt=p;break;}
   }
@@ -244,20 +270,20 @@ function plot(){
     pixels.data[i+2]=56+134*a-93*b;pixels.data[i+3]=255;
   }
   src.putImageData(pixels,0,0);
-  ctx.drawImage(off,42,5,w-46,h-21);
+  ctx.drawImage(off,46,5,w-50,h-21);
   ctx.font='10px Consolas, monospace';ctx.fillStyle='#BCD9E5';ctx.textAlign='right';
-  ctx.fillText('1120 m',37,11);ctx.fillText('480 m',37,h-16);
+  ctx.fillText(Math.round(scene.base+scene.depth)+' m',42,11);ctx.fillText(Math.round(scene.base)+' m',42,h-16);
   ctx.strokeStyle='#b9dcef26';ctx.lineWidth=1;
   for(let i=0;i<=4;i++){
-    const sx=42+(w-46)*i/4;ctx.beginPath();ctx.moveTo(sx,5);ctx.lineTo(sx,h-16);ctx.stroke();
+    const sx=46+(w-50)*i/4;ctx.beginPath();ctx.moveTo(sx,5);ctx.lineTo(sx,h-16);ctx.stroke();
     ctx.textAlign=i===0?'left':i===4?'right':'center';
-    ctx.fillText(i===0?'9.22 km':(scene.ly*(4-i)/4000).toFixed(1),sx,h-3);
+    ctx.fillText(i===0?lyKm.toFixed(2)+' km':(lyKm*(4-i)/4).toFixed(1),sx,h-3);
   }
 }
 function bar(id){
   const elm=$(id),n=+elm.value;
   elm.style.setProperty('--progress',100*(n-elm.min)/(elm.max-elm.min)+'%');
-  $(id+'Out').textContent=id==='pos'?((n+.5)*dx/1000).toFixed(3)+' km':id==='gain'?(n/100).toFixed(2)+' ×':n+'°';
+  $(id+'Out').textContent=id==='pos'?((n+.5)*dx/1000).toFixed(3)+' km':id==='gain'||id==='vscale'?(n/100).toFixed(2)+' ×':n+'°';
 }
 let previousView;
 function toggleCut(on){
@@ -265,8 +291,8 @@ function toggleCut(on){
   cut=on;$('slice').setAttribute('aria-pressed',on);$('slice').textContent=on?'恢复全景':'剖开云层';
   if(on){
     previousView={camera,id:document.querySelector('[data-cam][aria-pressed=true]')?.dataset.cam};
-    preset('along');camera.pitch=10;camera.d=7.4;camera.t[0]=projectedX();
-    note('剖面按消光系数着色，光照和海面云影保留完整云体的贡献。');
+    preset('along');camera.pitch=10;camera.d=Math.max(lxKm,lyKm)*.60;camera.t[0]=projectedX();
+    note('剖面按消光系数着色，光照和地表云影保留完整云体的贡献。');
   }else{
     camera=previousView.camera;
     document.querySelectorAll('[data-cam]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cam===previousView.id));
@@ -275,7 +301,7 @@ function toggleCut(on){
   requestDraw();
 }
 function detailState(){
-  $('detail').disabled=cut||$('heat').checked;
+  $('detail').disabled=cut||$('heat').checked||!!scene.isFog;
   $('detail').parentElement.style.opacity=$('detail').disabled?'.46':'1';
 }
 function fold(id,btn,closed){
@@ -283,29 +309,48 @@ function fold(id,btn,closed){
   $(btn).setAttribute('aria-expanded',!closed);plot();
 }
 function installUI(){
+  const title=scene.title||'积云云街';
+  document.title=title+' · PhyCloud 3D';
+  $('brandTitle').textContent=title;
+  $('loadTitle').textContent=title;
+  $('gridTag').textContent=nx+' × '+ny+' × '+nz;
+  $('dxTag').textContent='·　'+dx.toFixed(0)+' m / '+dz.toFixed(1)+' m 网格';
+  $('statDomain').textContent=lxKm.toFixed(2)+' × '+lyKm.toFixed(2)+' km';
+  $('statVert').textContent=Math.round(scene.base)+' – '+Math.round(scene.base+scene.depth)+' m';
+  $('statWind').textContent=(scene.cfg?.wind_speed??8)+' m/s';
   $('pitch').textContent=(scene.pitchSpectrum/1000).toFixed(3)+' km';
-  $('pos').value=540;
-  for(const id of ['pos','elev','az','gain']){
+  $('pos').max=String(nx-1);
+  const defPos=Math.min(nx-1,Math.round(nx*.65));
+  $('pos').value=String(defPos);$('pos').defaultValue=String(defPos);
+  if($('vscale')&&scene.defaultVertScale){
+    const dv=String(Math.round(scene.defaultVertScale*100));
+    $('vscale').value=dv;$('vscale').defaultValue=dv;
+  }
+  for(const id of ['pos','elev','az','gain','vscale']){
+    if(!$(id))continue;
     bar(id);
     $(id).oninput=()=>{
       bar(id);
       if(id==='pos'){plot();if(cut){camera.t[0]=projectedX();requestDraw(true);}return;}
+      if(id==='vscale'){requestDraw(true);return;}
       if(id==='gain')plot();
       clearTimeout(sliderTimer);sliderTimer=setTimeout(requestLight,90);
     };
   }
   $('plot').onpointermove=e=>{
     const r=$('plot').getBoundingClientRect(),c=$('profile').getBoundingClientRect();
-    const j=ny-1-Math.floor(ny*(e.clientX-r.left-42)/(r.width-46));
+    const j=ny-1-Math.floor(ny*(e.clientX-r.left-46)/(r.width-50));
     const k=nz-1-Math.floor(nz*(e.clientY-r.top-5)/(r.height-21));
     const tip=$('tip');tip.hidden=j<0||j>=ny||k<0||k>=nz;
     if(tip.hidden)return;
     const v=beta(k*N+j*nx+(+$('pos').value))*$('gain').value/100;
-    tip.textContent='y '+((j+.5)*dx/1000).toFixed(2)+' km　'+(scene.base+(k+.5)*dz)+' m　β '+v.toFixed(5)+' m⁻¹';
+    tip.textContent='y '+((j+.5)*dx/1000).toFixed(2)+' km　'+(scene.base+(k+.5)*dz).toFixed(0)+' m　β '+v.toFixed(5)+' m⁻¹';
     tip.style.left=clamp(e.clientX-c.left-120,5,c.width-tip.offsetWidth-5)+'px';tip.style.top=(e.clientY-c.top-37)+'px';
   };
   $('plot').onpointerleave=()=>$('tip').hidden=true;
-  for(const id of ['shadow','heat','grid','detail'])$(id).onchange=()=>{detailState();requestDraw();};
+  for(const id of ['shadow','heat','grid','detail','groundToggle']){
+    if($(id))$(id).onchange=()=>{detailState();requestDraw();};
+  }
   for(const b of document.querySelectorAll('[data-cam]'))b.onclick=()=>preset(b.dataset.cam);
   $('slice').onclick=()=>toggleCut(!cut);
   $('viewToggle').onclick=()=>{
@@ -316,8 +361,9 @@ function installUI(){
     $(btn).onclick=()=>fold(id,btn,!$(id).classList.contains('closed'));
   }
   $('reset').onclick=()=>{
-    for(const id of ['elev','az','gain','pos']){$(id).value=id==='pos'?540:$(id).defaultValue;bar(id);}
+    for(const id of ['elev','az','gain','pos','vscale']){if($(id)){$(id).value=$(id).defaultValue;bar(id);}}
     for(const id of ['shadow','grid','heat','detail'])$(id).checked=$(id).defaultChecked;
+    if($('groundToggle'))$('groundToggle').checked=hasGround;
     if(main.classList.contains('hideControls'))$('viewToggle').click();
     toggleCut(false);detailState();preset('oblique');plot();requestLight();
   };
@@ -331,7 +377,7 @@ function installUI(){
     draw(false);canvas.toBlob(blob=>{
       if(!blob)return;
       const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-      a.download='CloudStreets_'+scene.seed+'_'+Date.now()+'.png';a.click();
+      a.download='PhyCloud3D_'+(scene.cloudType||'streets')+'_'+scene.seed+'_'+Date.now()+'.png';a.click();
       setTimeout(()=>URL.revokeObjectURL(a.href),15000);
     });
   };
@@ -339,7 +385,7 @@ function installUI(){
     if(e.metaKey||e.ctrlKey||e.altKey)return;
     const id={r:'reset',h:'viewToggle',f:'full'}[e.key.toLowerCase()];if(id)$(id).click();
   });
-  preset('oblique');navigation();plot();
+  detailState();preset('oblique');navigation();plot();
 }
 async function start(){
   if(!window.DecompressionStream)throw Error('浏览器缺少 gzip 解压支持，请使用新版 Chrome 或 Edge。');
@@ -348,12 +394,12 @@ async function start(){
   const stream=new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
   field=new Uint8Array(await new Response(stream).arrayBuffer());
   if(field.length!==N*nz)throw Error('云体数据长度异常，请重新获取完整文件。');
-  $('progress').textContent='正在计算云内光照和海面投影…';
+  $('progress').textContent='正在计算云内光照和地表投影…';
   setup();installUI();
   const url=URL.createObjectURL(new Blob(['('+lightWorker.toString()+')()'],{type:'text/javascript'}));
   worker=new Worker(url);URL.revokeObjectURL(url);
   worker.onerror=e=>failure(Error(e.message||'无法启动光照线程。请直接在本地浏览器中打开此文件。'));
   worker.onmessage=installLight;
-  worker.postMessage({field,scene});requestLight();
+  worker.postMessage({field,scene,padCells});requestLight();
 }
 start().catch(failure);

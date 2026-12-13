@@ -1,5 +1,6 @@
 """All distances are in metres. Profiles are simulation priors, not observations."""
 import math
+import re
 from dataclasses import dataclass, replace
 import numpy as np
 
@@ -35,8 +36,22 @@ PROFILES = {
     "veil": Layer("veil", 1420, 142, 11, 175, 1.9, 0.15, 0.23),
     "cellular": Layer("cellular", 625, 390, 11, 142, 1.21, 0.18, 2.5),
     "heads": Layer("heads", 665, 270, 12, 174, 1.23, -1.53, 2.7),
+    # Extended organization priors migrated from CloudAtlas into the 3D moist solver.
+    "mist": Layer("mist", 0, 115, 8.0, 460, 1.55, -0.18, 0.08, 0.83, 0.16),
+    "advection": Layer("advection", 0, 175, 8.5, 540, 2.15, -0.05, 0.14, 0.84, 0.09),
+    "valley": Layer("valley", 0, 145, 8.0, 440, 1.45, -0.14, 0.10, 0.84, 0.10),
+    "open_cell": Layer("open_cell", 610, 460, 12, 520, 1.08, -0.46, 2.7),
+    "waves": Layer("waves", 1760, 290, 10.5, 260, 1.95, -0.24, 0.52),
+    "ribbon": Layer("ribbon", 1820, 215, 11, 230, 2.4, 0.04, 0.26),
 }
-CLOUD_TYPES = tuple(PROFILES)[:9] + ("mixed",)
+
+GROUND_FOG_KINDS = frozenset(("fog", "mist", "advection", "valley"))
+GROUND_KINDS = GROUND_FOG_KINDS | frozenset(("haze",))
+CONVECTIVE_KINDS = frozenset(("heads", "cumulus", "streets", "cellular", "open_cell"))
+
+EXTENDED_TYPES = ("mist", "advection", "valley", "open_cell", "waves", "ribbon")
+CLOUD_TYPES = tuple(PROFILES)[:9] + ("mixed",) + EXTENDED_TYPES
+
 RECIPES = {
     "veil_cumulus": (("heads", 1.0), ("veil", 1.0)),
     # One continuous liquid volume from thin cellular layer to rising towers.
@@ -47,6 +62,58 @@ RECIPES = {
     "wispy_thin_cirrus": (("wispy", 0.9), ("thin", 0.68), ("cirrus", 0.75)),
 }
 MIXED_RECIPES = tuple(RECIPES)
+
+TYPE_LABELS = {
+    "haze": "区域性霾",
+    "fog": "贴地雾海",
+    "mist": "斑块薄雾",
+    "advection": "平流雾带",
+    "valley": "河谷薄雾",
+    "thin": "薄幕云",
+    "ribbon": "高空薄云带",
+    "cirrus": "羽状卷云",
+    "cumulus": "散积云",
+    "wispy": "丝缕碎云",
+    "stratus": "破碎层云",
+    "floccus": "絮状积云",
+    "streets": "积云云街",
+    "cellular_cumulus": "密集胞状积云",
+    "cellular": "密集胞状积云",
+    "open_cell": "开放胞状云",
+    "waves": "波状云列",
+    "veil_cumulus": "薄幕与积云",
+    "thin_cumulus": "薄云与浅积云",
+    "haze_cumulus_cirrus": "霾、积云与卷云",
+    "haze_stratus_cirrus": "霾、层云与卷云",
+    "wispy_thin_cirrus": "丝缕、薄幕与卷云",
+}
+
+
+def parse_custom_recipe(spec: str):
+    """Parse ascending non-overlapping multi-layer recipes like 'mist=0.7+streets+cirrus=0.45'."""
+    parts = spec.split("+")
+    if not 2 <= len(parts) <= 5 or len(spec) > 120:
+        raise ValueError("custom recipe must combine 2 to 5 layers with '+'")
+    layout = []
+    prev_top = 0.0
+    for part in parts:
+        match = re.fullmatch(r"([a-z_]+)(?:=([0-9](?:[.][0-9]{1,4})?))?", part.strip())
+        if not match:
+            raise ValueError(f"invalid layer token {part!r}; expected layer or layer=weight")
+        kind = match.group(1)
+        if kind == "cellular_cumulus":
+            kind = "cellular"
+        weight = float(match.group(2) or 1.0)
+        if kind not in PROFILES or not (0.0 < weight <= 3.0):
+            raise ValueError(f"unknown layer {kind!r} or weight outside (0, 3]")
+        p = PROFILES[kind]
+        if p.base < prev_top:
+            raise ValueError(
+                f"layers must ascend without overlap: {kind} base {p.base} m < previous top {prev_top} m"
+            )
+        prev_top = p.base + p.depth
+        layout.append((kind, weight))
+    return tuple(layout)
 
 
 @dataclass(frozen=True)
@@ -116,19 +183,30 @@ class Scene:
 
 
 def profiles(scene, cloud_type, recipe):
-    if cloud_type not in CLOUD_TYPES:
-        raise ValueError(f"choose from {CLOUD_TYPES}")
-    rng = np.random.default_rng(scene.seed)
-    if cloud_type == "mixed":
-        if recipe is None:
-            recipe = str(rng.choice(MIXED_RECIPES))
-        if recipe not in RECIPES:
-            raise ValueError(f"choose from {MIXED_RECIPES}")
-        layout = RECIPES[recipe]
-    elif recipe is not None:
-        raise ValueError("recipe is only valid with mixed")
+    if "+" in cloud_type:
+        if recipe is not None:
+            raise ValueError("recipe cannot be combined with custom '+' layout")
+        layout = parse_custom_recipe(cloud_type)
+        resolved = cloud_type
+    elif cloud_type in MIXED_RECIPES and recipe is None:
+        layout = RECIPES[cloud_type]
+        resolved = cloud_type
     else:
-        layout = ((cloud_type, 1.0),)
+        if cloud_type not in CLOUD_TYPES:
+            raise ValueError(f"choose from {CLOUD_TYPES} or a '+' multi-layer recipe")
+        rng = np.random.default_rng(scene.seed)
+        if cloud_type == "mixed":
+            if recipe is None:
+                recipe = str(rng.choice(MIXED_RECIPES))
+            if recipe not in RECIPES:
+                raise ValueError(f"choose from {MIXED_RECIPES}")
+            layout = RECIPES[recipe]
+            resolved = recipe
+        elif recipe is not None:
+            raise ValueError("recipe is only valid with mixed")
+        else:
+            layout = ((cloud_type, 1.0),)
+            resolved = None
     result = []
     for kind, loading in layout:
         p = PROFILES[kind]
@@ -142,4 +220,4 @@ def profiles(scene, cloud_type, recipe):
                 loading=loading,
             )
         )
-    return recipe, result
+    return resolved, result

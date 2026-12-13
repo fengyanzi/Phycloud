@@ -1,8 +1,9 @@
-"""Build an offline 3D volume viewer from the local CloudSim v5 package."""
+"""Build an offline 3D multi-type cloud volume viewer from CloudSim v5/v6."""
 from __future__ import annotations
 import argparse
 import base64
 import gzip
+import io
 import json
 import math
 from dataclasses import asdict, replace
@@ -10,149 +11,585 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
-from cloudsim_v5 import Scene
-from cloudsim_v5.config import PROFILES
+from cloudsim_v5 import Scene, CLOUD_TYPES, MIXED_RECIPES
+from cloudsim_v5.config import (
+    CONVECTIVE_KINDS,
+    GROUND_FOG_KINDS,
+    GROUND_KINDS,
+    PROFILES,
+    TYPE_LABELS,
+    profiles,
+)
 from cloudsim_v5.weather import Weather, volume
 
 ROOT = Path(__file__).resolve().parent
 NX, NY, NZ = 768, 576, 40
-DS, BASE, DEPTH = 16., 480., 640.
+DS, BASE, DEPTH = 16.0, 480.0, 640.0
 LX, LY, DZ = NX * DS, NY * DS, DEPTH / NZ
-SPACING = 2304.
-SCALE = .18
+SPACING = 2304.0
+SCALE = 0.18
 
 
 class RollWeather(Weather):
-    """A kinematic boundary-layer roll forcing, superimposed on v5 thermals."""
+    """Decoupled boundary-layer roll forcing with along-wind convective intermittency.
+
+    roll_amp controls cross-wind roll updraft modulation (0 disables rolls cleanly);
+    roll_bias shifts mean moisture independently;
+    intermittency breaks continuous streets into natural along-wind cloud trains.
+    """
+
+    def __init__(
+        self,
+        scene,
+        device,
+        *,
+        roll_amp=1.0,
+        roll_bias=0.0,
+        intermittency=0.68,
+        spacing=SPACING,
+    ):
+        super().__init__(scene, device)
+        self.roll_amp = float(roll_amp)
+        self.roll_bias = float(roll_bias)
+        self.intermittency = float(intermittency)
+        self.spacing = float(spacing)
+
     def drivers(self, p, x, y):
         moist, lift, rough, dx, dy = super().drivers(p, x, y)
+        if p.kind != "streets" or (self.roll_amp == 0.0 and self.roll_bias == 0.0):
+            return moist + self.roll_bias, lift, rough, dx, dy
         n = self.noise
-        # Wind in +x. Long rolls meander, with slowly changing strength.
-        shift = 169*n(x,y,1550,94,2.2) + 73*n(x,y,560,95,2.9) + 30*dx
-        phase = 2*math.pi*(y+shift)/SPACING
-        up = torch.exp(-1.78*(1. + torch.cos(phase)))
-        patch = n(x,y,630,96,1.55)
-        small = n(x,y,193,97,1.15,.44)
-        # Broad subsiding corridors suppress most clouds between streets.
-        moist = .50*moist + .24*patch + 1.27*up - .99 + .18*small
-        lift = .53*lift + .33*patch + .39*small + 1.22*up - .72
-        return moist,lift,rough,dx,dy
+        a = self.angle + p.turn
+        c, s = math.cos(a), math.sin(a)
+        u = c * x + s * y
+        v = c * y - s * x
+        # Meandering rolls with slow wavelength drift (avoids rigid parallel stripes).
+        shift = 215.0 * n(x, y, 1850, 94, 2.3) + 82.0 * n(x, y, 620, 95, 2.7) + 28.0 * dy
+        phase = 2.0 * math.pi * (v + shift) / self.spacing
+        up = torch.exp(-1.72 * (1.0 + torch.cos(phase)))
+        # Along-wind intermittent convective packets break endless continuous streets.
+        train = 0.62 * n(x, y, 1180, 96, 1.35) + 0.45 * n(x, y, 520, 98, 1.2)
+        gap_mod = 1.0 - self.intermittency * torch.sigmoid(-1.55 * (train + 0.18))
+        small = n(x, y, 195, 97, 1.12, 0.44)
+        # Zero-mean centered roll forcing so roll_amp and roll_bias stay decoupled.
+        roll_signal = (up * gap_mod - 0.34) * self.roll_amp
+        moist = 0.56 * moist + 1.32 * roll_signal + 0.24 * train + 0.17 * small + self.roll_bias
+        lift = 0.52 * lift + 1.38 * roll_signal + 0.34 * train + 0.38 * small
+        return moist, lift, rough, dx, dy
 
 
-def eddies(x, y, z, wavelength, seed, device):
+def eddies(x, y, z, wavelength, seed, device, lx, ly, depth):
     """Smooth, seeded 3D value noise at a fixed world wavelength."""
-    span = (LX,LY,DEPTH)
-    nx,ny,nz = (int(math.ceil(d/wavelength))+4 for d in span)
-    values = torch.as_tensor(np.random.default_rng(seed).standard_normal((nz,ny,nx),
-                            dtype=np.float32),device=device)
-    coords = torch.stack(torch.broadcast_tensors(*(
-        (q/wavelength+1.)*(2./(size-1))-1. for q,size in zip((x,y,z),(nx,ny,nz)))),dim=-1)
-    return F.grid_sample(values[None,None],coords[None],align_corners=True,
-                         padding_mode="border")[0,0]*1.7
+    span = (lx, ly, depth)
+    nx, ny, nz = (max(4, int(math.ceil(d / wavelength)) + 4) for d in span)
+    values = torch.as_tensor(
+        np.random.default_rng(seed).standard_normal((nz, ny, nx), dtype=np.float32),
+        device=device,
+    )
+    coords = torch.stack(
+        torch.broadcast_tensors(
+            *((q / wavelength + 1.0) * (2.0 / (size - 1)) - 1.0 for q, size in zip((x, y, z), (nx, ny, nz)))
+        ),
+        dim=-1,
+    )
+    return F.grid_sample(values[None, None], coords[None], align_corners=True, padding_mode="border")[0, 0] * 1.7
+
+
+def _domain_for_layers(layer_list, nz_default=40):
+    """Choose physically appropriate vertical domain [base, base+depth] and nz."""
+    if len(layer_list) == 1 and layer_list[0].kind == "streets":
+        return BASE, DEPTH, nz_default
+    low = min(p.base for p in layer_list)
+    high = max(p.base + p.depth for p in layer_list)
+    depth = max(80.0, high - low)
+    if len(layer_list) == 1 and layer_list[0].kind in GROUND_FOG_KINDS:
+        depth = max(depth, 160.0)
+        return 0.0, depth, min(nz_default, 32)
+    return float(low), float(depth), nz_default
+
+
+def _sculpt_convective(
+    raw,
+    *,
+    nx,
+    ny,
+    nz,
+    ds,
+    depth,
+    seed,
+    device,
+    roll_shift_amp=0.0,
+    spacing=SPACING,
+):
+    """Sculpt realistic 3D convective cloud morphology directly into float32 beta.
+
+    Key improvements over v5 street3d:
+    1. Two-scale support separates shallow flat humilis/fractus (reach ~0.16-0.38)
+       from mature multi-lobe towers (reach ~0.65-0.98), eliminating vertical columns.
+    2. Flat-but-undulating LCL cloud base keeps mature cloud bottoms cohesive.
+    3. Height-dependent inward turret tapering + 3D billow entrainment carves
+       cauliflower domes and flank clefts directly into the unquantized beta field.
+    """
+    lx, ly, dz = nx * ds, ny * ds, depth / nz
+    field = torch.empty_like(raw)
+    tau2d = raw.sum(0) * dz
+    # Two-scale horizontal support: core thermal (~160 m) vs broad cluster (~480 m).
+    k_core = max(3, int(round(160.0 / ds)) | 1)
+    k_broad = max(5, int(round(480.0 / ds)) | 1)
+    sup_core = F.avg_pool2d(tau2d[None, None], k_core, 1, k_core // 2)[0, 0]
+    sup_broad = F.avg_pool2d(tau2d[None, None], k_broad, 1, k_broad // 2)[0, 0]
+    # Small isolated thermals stay genuinely shallow; mature clusters grow tall domes.
+    cluster_factor = 1.0 - torch.exp(-sup_broad / 3.4)
+    core_factor = 1.0 - torch.exp(-sup_core / 2.2)
+    reach = (0.16 + 0.56 * cluster_factor + 0.26 * core_factor * cluster_factor).clamp(0.16, 0.98)
+    # Local core-to-margin ratio drives inward tapering of upper cloud turrets.
+    core_ratio = (sup_core / (sup_broad + 0.35)).clamp(0.0, 1.5)
+
+    z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
+    x = torch.arange(nx, device=device)[None, None, :] * ds
+    f = z / depth
+    # Smooth mesoscale LCL base height (macroscopically flat with gentle +/-14 m undulation).
+    z_lcl_base = 0.075 * depth
+    for row in range(0, ny, 72):
+        y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
+        r_slice = reach[row : row + y.shape[1]]
+        cr_slice = core_ratio[row : row + y.shape[1]]
+
+        def noise(length, i):
+            return eddies(x, y, z, length, seed + 500 + i, device, lx, ly, depth)
+
+        q = noise(146.0, 0)
+        r = noise(74.0, 1)
+        fine = noise(31.0, 2)
+        lcl_wave = eddies(x, y, z[:1], 950.0, seed + 590, device, lx, ly, depth)[0]
+        z_lcl = z_lcl_base + 14.0 * torch.tanh(lcl_wave * 0.7)
+
+        # Downwind shear tilt + optional decoupled cross-wind roll shift.
+        xx = x - 96.0 * f + (8.0 + 38.0 * f) * q + 22.0 * r + 10.0 * fine
+        roll_disp = (
+            roll_shift_amp * torch.sin(2.0 * math.pi * y / spacing) * torch.sin(math.pi * f)
+            if roll_shift_amp != 0.0
+            else 0.0
+        )
+        yy = y + roll_disp + (12.0 + 34.0 * f) * noise(120.0, 3) + 18.0 * noise(62.0, 4) + 9.0 * noise(29.0, 5)
+
+        # Normalized height within each cloud's own vertical reach (0 at LCL, 1 at local turret top).
+        local_depth = (r_slice * depth).clamp_min(0.14 * depth)
+        h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
+        # Map into source volume height with dome-shaped billow undulation at the top.
+        dome_warp = (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * (48.0 * noise(118.0, 6) + 22.0 * noise(56.0, 7) + 10.0 * fine)
+        zz = z_lcl + h_norm * (0.92 * depth) + dome_warp
+
+        coord = torch.stack(
+            [xx * (2.0 / max(ds, lx - ds)) - 1.0, yy * (2.0 / max(ds, ly - ds)) - 1.0, (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0],
+            dim=-1,
+        )
+        work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
+
+        # Soft domain boundary taper.
+        edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
+        fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
+        taper = fade.square() * (3.0 - 2.0 * fade)
+
+        # Crisp, flat LCL base transition + smooth rounded turret cap.
+        base_gate = torch.sigmoid((z - z_lcl) / 14.0)
+        cap_gate = torch.sigmoid((1.04 - h_norm + 0.14 * q + 0.08 * r) * 6.5)
+
+        # Height-dependent inward turret tapering + 3D dry-air entrainment clefts.
+        # Erodes upper flanks faster than warm cores, producing cauliflower domes
+        # instead of vertical pillars even with GLSL uDetail disabled.
+        flank_exposure = (1.18 - 0.55 * cr_slice).clamp(0.35, 1.25)
+        upper_weight = h_norm.clamp(0.0, 1.25).pow(1.55)
+        entrainment = (
+            0.0014
+            + upper_weight * flank_exposure * (0.0095 + 0.0042 * q + 0.0038 * r + 0.0030 * fine)
+            + 0.0018 * (r + fine).clamp_min(0.0)
+        ).clamp_min(0.0)
+        billow_gain = torch.exp(0.16 * r + 0.22 * fine - 0.04)
+        work = (work - entrainment).clamp_min(0.0) * taper * base_gate * cap_gate * billow_gain
+        field[:, row : row + work.shape[1]] = work
+    return field
+
+
+def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False):
+    """3D shear/turbulence refinement for stratiform, wave, cirrus, and ground fog layers."""
+    lx, ly, dz = nx * ds, ny * ds, depth / nz
+    field = torch.empty_like(raw)
+    z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
+    x = torch.arange(nx, device=device)[None, None, :] * ds
+    f = z / depth
+    amp_xy = 0.35 if is_ground else 0.72
+    for row in range(0, ny, 72):
+        y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
+
+        def noise(length, i):
+            return eddies(x, y, z, length, seed + 500 + i, device, lx, ly, depth)
+
+        q = noise(160.0, 0)
+        r = noise(76.0, 1)
+        fine = noise(34.0, 2)
+        xx = x - (24.0 if is_ground else 64.0) * f + amp_xy * (26.0 * q + 14.0 * r)
+        yy = y + amp_xy * (24.0 * noise(140.0, 3) + 12.0 * noise(68.0, 4))
+        zz = z + (0.08 if is_ground else 0.14) * depth * (0.6 * q + 0.4 * r)
+        coord = torch.stack(
+            [xx * (2.0 / max(ds, lx - ds)) - 1.0, yy * (2.0 / max(ds, ly - ds)) - 1.0, (zz - 0.5 * dz) * 2.0 / max(dz, depth - dz) - 1.0],
+            dim=-1,
+        )
+        work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
+        edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
+        fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
+        taper = fade.square() * (3.0 - 2.0 * fade)
+        top = ((depth - z) / max(24.0, 0.14 * depth)).clamp(0.0, 1.0)
+        base_g = 1.0 if is_ground else (z / max(20.0, 0.10 * depth)).clamp(0.0, 1.0)
+        dil = (0.0005 if is_ground else 0.0010) * (1.0 + 0.5 * r + 0.4 * fine).clamp_min(0.0)
+        field[:, row : row + work.shape[1]] = (work - dil).clamp_min(0.0) * taper * top * base_g * torch.exp(
+            (0.08 if is_ground else 0.14) * r + (0.10 if is_ground else 0.16) * fine - 0.02
+        )
+    return field
 
 
 @torch.no_grad()
-def generate(seed, device, amount, roll=True):
-    cfg = Scene(seed=seed,grid_m=DS,levels=NZ,steps=10,wind_deg=0.,
-                sun_zenith_deg=52.,sun_azimuth_deg=335.,gsd_m=DS,
-                wind_speed=8.,shear=3.,cloud_amount=amount,scale_factor=1.85)
-    weather = (RollWeather if roll else Weather)(cfg,device)
-    p = replace(PROFILES["streets"],base=BASE,depth=DEPTH,cell=386.,aspect=1.22,
-                lift=2.9,bias=-.32)
-    raw = torch.empty((NZ,NY,NX),device=device)
-    for row in range(0,NY,96):
-        h = min(96,NY-row)
-        vol = volume(weather,p,(0,row*DS,(NX-1)*DS,(row+h-1)*DS))
-        raw[:,row:row+h] = vol.beta[:,2:2+h,2:2+NX]
-    # A correlated, height-dependent displacement models the unresolved
-    # interface between wet and dry air. No 2D opacity map is extruded.
-    field = torch.empty_like(raw)
-    # Weak isolated thermals have a smaller vertical reach. Average over
-    # a ~300 m neighbourhood, so a thin fringe of a large cloud is retained.
-    support = F.avg_pool2d(raw.sum(0)[None,None]*DZ,19,1,9)[0,0]
-    reach = .50+.53*(1-torch.exp(-support/4.0))
-    z = (torch.arange(NZ,device=device)[:,None,None]+.5)*DZ
-    x = torch.arange(NX,device=device)[None,None,:]*DS
-    f = z/DEPTH
-    for row in range(0,NY,72):
-        y = torch.arange(row,min(NY,row+72),device=device)[None,:,None]*DS
-        def noise(length,i):
-            return eddies(x,y,z,length,seed+500+i,device)
-        q = noise(146,0)
-        r = noise(78,1)
-        fine = noise(33,2)
-        # Downwind tilt of rising turrets plus transverse overturning.
-        xx = x - 108*f + (10 + 36*f)*q + 21*r + 10*fine
-        yy = (y + 65*torch.sin(2*math.pi*y/SPACING)*torch.sin(math.pi*f)
-              + (15+32*f)*noise(122,3) + 18*noise(66,4)+9*noise(31,5))
-        zz = (z-78.)/reach[row:row+y.shape[1]]+78. + (.19+.81*f)*(52*noise(125,6)+24*noise(61,7)+11*fine)
-        coord = torch.stack([xx*(2/(LX-DS))-1, yy*(2/(LY-DS))-1, (zz-.5*DZ)*2/(DEPTH-DZ)-1],dim=-1)
-        work = F.grid_sample(raw[None,None],coord[None],padding_mode="zeros",
-                             align_corners=True)[0,0]
-        # A soft boundary avoids displaying a cut box around the experiment.
-        edge = torch.minimum(torch.minimum(x,LX-DS-x),torch.minimum(y,LY-DS-y))
-        fade = ((edge-24)/325).clamp(0,1)
-        taper = fade.square()*(3-2*fade)
-        top = ((DEPTH-z)/80).clamp(0,1)
-        base = ((z-41-10*q)/48).clamp(0,1)
-        # Dilution acts most strongly on the edges of weaker thermals.
-        dilution = (.0018 + .0017*q + .0026*r + .0026*fine
-                    + .0015*noise(21,9)).clamp_min(0.)
-        work = (work-dilution).clamp_min(0.) * taper * top * base * torch.exp(.13*r+.21*fine-.04)
-        field[:,row:row+work.shape[1]] = work
-    # World-space coordinates of cell centres relative to bounds are
-    # (i+.5)*DS, (j+.5)*DS, BASE+(k+.5)*DZ.
-    return field.cpu().numpy(),cfg,p
+def _generate_once(
+    seed,
+    device,
+    amount,
+    *,
+    cloud_type="streets",
+    nx=NX,
+    ny=NY,
+    nz=NZ,
+    ds=DS,
+    roll_amp=1.0,
+    roll_bias=0.0,
+    roll_shift_amp=0.0,
+    intermittency=0.68,
+    bias_offset=0.0,
+):
+    lx, ly = nx * ds, ny * ds
+    wind_deg = 0.0 if cloud_type == "streets" else 18.0
+    scale_factor = 1.85 if cloud_type == "streets" else 1.55
+    cfg = Scene(
+        seed=seed,
+        grid_m=ds,
+        levels=nz,
+        steps=10,
+        wind_deg=wind_deg,
+        sun_zenith_deg=52.0,
+        sun_azimuth_deg=335.0,
+        gsd_m=ds,
+        wind_speed=8.0 if cloud_type == "streets" else 5.5,
+        shear=3.0 if cloud_type == "streets" else 2.0,
+        cloud_amount=amount,
+        scale_factor=scale_factor,
+    )
+    _, layer_list = profiles(cfg, cloud_type, None)
+    base, depth, nz_use = _domain_for_layers(layer_list, nz_default=nz)
+    dz = depth / nz_use
+    cfg = replace(cfg, levels=nz_use)
+
+    use_roll = cloud_type == "streets"
+    weather = (
+        RollWeather(
+            cfg,
+            device,
+            roll_amp=roll_amp,
+            roll_bias=roll_bias + bias_offset,
+            intermittency=intermittency,
+            spacing=SPACING,
+        )
+        if use_roll
+        else Weather(cfg, device)
+    )
+
+    combined = torch.zeros((nz_use, ny, nx), device=device)
+    primary_p = layer_list[0]
+    for idx, p in enumerate(layer_list):
+        if p.kind == "streets":
+            p = replace(p, base=base, depth=depth, cell=386.0, aspect=1.22, lift=2.9, bias=-0.30 + bias_offset)
+        else:
+            p = replace(p, bias=p.bias + bias_offset)
+        if idx == 0:
+            primary_p = p
+
+        # Compute each layer on its native vertical slice count then map into unified [base, base+depth].
+        raw_layer = torch.empty((nz_use, ny, nx), device=device)
+        for row in range(0, ny, 96):
+            h = min(96, ny - row)
+            vol = volume(weather, p, (0.0, row * ds, (nx - 1) * ds, (row + h - 1) * ds))
+            raw_layer[:, row : row + h] = vol.beta[:, 2 : 2 + h, 2 : 2 + nx]
+
+        if p.kind in CONVECTIVE_KINDS:
+            sculpted = _sculpt_convective(
+                raw_layer,
+                nx=nx,
+                ny=ny,
+                nz=nz_use,
+                ds=ds,
+                depth=p.depth if len(layer_list) > 1 else depth,
+                seed=seed + 131 * idx,
+                device=device,
+                roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
+                spacing=SPACING,
+            )
+        else:
+            sculpted = _sculpt_general(
+                raw_layer,
+                nx=nx,
+                ny=ny,
+                nz=nz_use,
+                ds=ds,
+                depth=p.depth if len(layer_list) > 1 else depth,
+                seed=seed + 131 * idx,
+                device=device,
+                is_ground=p.kind in GROUND_KINDS,
+            )
+
+        if len(layer_list) == 1:
+            combined = sculpted
+        else:
+            # Resample layer [p.base, p.base + p.depth] onto unified [base, base + depth].
+            z_world = base + (torch.arange(nz_use, device=device) + 0.5) * dz
+            z_norm = (z_world - p.base) / p.depth
+            in_layer = (z_norm >= 0.0) & (z_norm <= 1.0)
+            if in_layer.any():
+                z_idx = (z_norm[in_layer] * (nz_use - 1)).clamp(0, nz_use - 1)
+                z0 = z_idx.floor().long()
+                z1 = (z0 + 1).clamp_max(nz_use - 1)
+                w1 = (z_idx - z0.float())[:, None, None]
+                combined[in_layer] += sculpted[z0] * (1.0 - w1) + sculpted[z1] * w1
+
+    return combined.cpu().numpy(), cfg, primary_p, base, depth, nz_use, ds, layer_list
 
 
-def describe(beta,cfg,p,roll):
-    tau = beta.sum(0,dtype=np.float64)*DZ
+@torch.no_grad()
+def generate(
+    seed,
+    device,
+    amount,
+    roll=True,
+    *,
+    cloud_type="streets",
+    nx=NX,
+    ny=NY,
+    nz=NZ,
+    ds=DS,
+    roll_amp=None,
+    roll_bias=0.0,
+    roll_shift_amp=0.0,
+    intermittency=0.68,
+    target_fraction=None,
+):
+    eff_roll_amp = (1.0 if roll else 0.0) if roll_amp is None else float(roll_amp)
+    bias_offset = 0.0
+    if target_fraction is not None:
+        # Lightweight 5-step bisection on moisture bias to match target tau > 0.5 coverage.
+        lo, hi = -1.6, 1.6
+        for _ in range(5):
+            mid = 0.5 * (lo + hi)
+            beta_try, _, _, _, depth_try, nz_try, _, _ = _generate_once(
+                seed,
+                device,
+                amount,
+                cloud_type=cloud_type,
+                nx=max(64, nx // 2),
+                ny=max(48, ny // 2),
+                nz=min(24, nz),
+                ds=ds * 2.0,
+                roll_amp=eff_roll_amp,
+                roll_bias=roll_bias,
+                roll_shift_amp=roll_shift_amp,
+                intermittency=intermittency,
+                bias_offset=mid,
+            )
+            frac = float((beta_try.sum(0) * (depth_try / nz_try) > 0.5).mean())
+            if frac < target_fraction:
+                lo = mid
+            else:
+                hi = mid
+        bias_offset = 0.5 * (lo + hi)
+
+    return _generate_once(
+        seed,
+        device,
+        amount,
+        cloud_type=cloud_type,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        ds=ds,
+        roll_amp=eff_roll_amp,
+        roll_bias=roll_bias,
+        roll_shift_amp=roll_shift_amp,
+        intermittency=intermittency,
+        bias_offset=bias_offset,
+    )
+
+
+def describe(
+    beta,
+    cfg,
+    p,
+    roll,
+    *,
+    cloud_type="streets",
+    base=BASE,
+    depth=DEPTH,
+    ds=DS,
+    roll_amp=1.0,
+    roll_bias=0.0,
+    roll_shift_amp=0.0,
+    intermittency=0.68,
+    layer_list=None,
+):
+    nz, ny, nx = beta.shape
+    lx, ly, dz = nx * ds, ny * ds, depth / nz
+    tau = beta.sum(0, dtype=np.float64) * dz
     avg = tau.mean(1)
-    period = LY/(1+int(np.argmax(abs(np.fft.rfft(avg))[1:])))
-    return dict(nx=NX,ny=NY,nz=NZ,dx=DS,dz=DZ,base=BASE,depth=DEPTH,
-                lx=LX,ly=LY,spacing=SPACING,scale=max(SCALE,float(beta.max())),seed=cfg.seed,
-                fraction=float(np.mean(tau>.5)),tauMean=float(tau.mean()),
-                pitchSpectrum=period, betaMax=float(beta.max()), roll=roll,
-                cfg=asdict(cfg), profile=asdict(p))
+    spec = abs(np.fft.rfft(avg))[1:]
+    period = ly / (1 + int(np.argmax(spec))) if spec.size and spec.max() > 0 else ly
+    is_fog = len(layer_list or [p]) == 1 and p.kind in GROUND_KINDS
+    tint = [0.85, 0.91, 0.98] if p.kind == "haze" else [0.92, 0.95, 0.98] if is_fog else [1.0, 0.996, 0.99]
+    title = TYPE_LABELS.get(cloud_type, cloud_type)
+    if "+" in cloud_type:
+        title = " + ".join(TYPE_LABELS.get(part.split("=")[0], part.split("=")[0]) for part in cloud_type.split("+"))
+    return dict(
+        nx=int(nx),
+        ny=int(ny),
+        nz=int(nz),
+        dx=float(ds),
+        dz=float(dz),
+        base=float(base),
+        depth=float(depth),
+        lx=float(lx),
+        ly=float(ly),
+        spacing=float(SPACING),
+        scale=max(SCALE, float(beta.max())),
+        seed=int(cfg.seed),
+        cloudType=cloud_type,
+        title=title,
+        isFog=bool(is_fog),
+        tint=tint,
+        defaultVertScale=3.0 if is_fog else 1.0,
+        fraction=float(np.mean(tau > 0.5)),
+        tauMean=float(tau.mean()),
+        pitchSpectrum=float(period),
+        betaMax=float(beta.max()),
+        roll=bool(roll),
+        rollAmp=float(roll_amp),
+        rollBias=float(roll_bias),
+        rollShiftAmp=float(roll_shift_amp),
+        intermittency=float(intermittency),
+        cfg=asdict(cfg),
+        profile=asdict(p),
+    )
 
 
-def pack(data, meta, dest):
+def _encode_ground(image_path: Path | None, nx: int, ny: int) -> str:
+    if image_path is None:
+        return ""
+    with Image.open(image_path) as im:
+        im = im.convert("RGB")
+        w, h = im.size
+        target_ar = nx / ny
+        if w / h > target_ar:
+            nw = int(round(h * target_ar))
+            left = (w - nw) // 2
+            im = im.crop((left, 0, left + nw, h))
+        else:
+            nh = int(round(w / target_ar))
+            top = (h - nh) // 2
+            im = im.crop((0, top, w, top + nh))
+        im = im.resize((min(1024, nx * 2), min(1024, ny * 2)), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=82, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def pack(data, meta, dest, ground_image: Path | None = None):
     # A square-root code allocates more bits to thin wisps.
-    quant = np.rint(np.sqrt(np.clip(data/meta["scale"],0,1))*255).astype(np.uint8)
-    meta["tauMae"] = float(np.abs((quant.astype(np.float32)**2*(meta["scale"]/65025)
-                                   -data).sum(0)*DZ).mean())
-    payload = base64.b64encode(gzip.compress(quant.tobytes(),compresslevel=7,mtime=0)).decode()
-    template = (ROOT/"viewer.html").read_text(encoding="utf-8")
-    template=template.replace("__APP__", (ROOT/"app.js").read_text(encoding="utf-8"))
-    template=template.replace("__FRAG__", (ROOT/"volume.glsl").read_text(encoding="utf-8"))
-    dest.write_text(template.replace("__SCENE_JSON__",json.dumps(meta))
-                    .replace("__FIELD_DATA__",payload),encoding="utf-8")
+    quant = np.rint(np.sqrt(np.clip(data / meta["scale"], 0, 1)) * 255).astype(np.uint8)
+    meta["tauMae"] = float(
+        np.abs((quant.astype(np.float32) ** 2 * (meta["scale"] / 65025) - data).sum(0) * meta["dz"]).mean()
+    )
+    payload = base64.b64encode(gzip.compress(quant.tobytes(), compresslevel=7, mtime=0)).decode()
+    ground_b64 = _encode_ground(ground_image, meta["nx"], meta["ny"])
+    template = (ROOT / "viewer.html").read_text(encoding="utf-8")
+    template = template.replace("__APP__", (ROOT / "app.js").read_text(encoding="utf-8"))
+    template = template.replace("__FRAG__", (ROOT / "volume.glsl").read_text(encoding="utf-8"))
+    template = template.replace("__GROUND_DATA__", ground_b64)
+    dest.write_text(
+        template.replace("__SCENE_JSON__", json.dumps(meta, ensure_ascii=False)).replace("__FIELD_DATA__", payload),
+        encoding="utf-8",
+    )
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed",type=int,default=2035)
-    parser.add_argument("--amount",type=float,default=.50)
-    parser.add_argument("--out",type=Path,default=Path("output/street3d"))
-    parser.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--no-roll",action="store_true")
-    parser.add_argument("--data-only",action="store_true")
-    parser.add_argument("--from-npz",type=Path)
-    args=parser.parse_args()
-    args.out.mkdir(exist_ok=True,parents=True)
-    torch.set_num_threads(min(6,torch.get_num_threads()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--type", dest="cloud_type", default="streets", help="preset name or '+' multi-layer recipe")
+    parser.add_argument("--seed", type=int, default=2035)
+    parser.add_argument("--amount", type=float, default=0.50)
+    parser.add_argument("--nx", type=int, default=NX)
+    parser.add_argument("--ny", type=int, default=NY)
+    parser.add_argument("--nz", type=int, default=NZ)
+    parser.add_argument("--dx", type=float, default=DS)
+    parser.add_argument("--out", type=Path, default=Path("output/street3d"))
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--no-roll", action="store_true")
+    parser.add_argument("--roll-amp", type=float, default=None, help="decoupled roll updraft amplitude")
+    parser.add_argument("--roll-bias", type=float, default=0.0, help="decoupled mean moisture offset")
+    parser.add_argument("--roll-shift", type=float, default=0.0, help="decoupled periodic lateral displacement (m)")
+    parser.add_argument("--intermittency", type=float, default=0.68, help="along-wind cloud street break-up [0..1]")
+    parser.add_argument("--target-fraction", type=float, default=None, help="match tau>0.5 coverage fraction")
+    parser.add_argument("--ground-image", type=Path, default=None, help="optional RGB map embedded on ground plane")
+    parser.add_argument("--data-only", action="store_true")
+    parser.add_argument("--from-npz", type=Path)
+    args = parser.parse_args()
+    args.out.mkdir(exist_ok=True, parents=True)
+    torch.set_num_threads(min(6, torch.get_num_threads()))
     if args.from_npz:
-        with np.load(args.from_npz,allow_pickle=False) as d:
-            data,meta=d["beta"],json.loads(str(d["metadata"]))
+        with np.load(args.from_npz, allow_pickle=False) as d:
+            data, meta = d["beta"], json.loads(str(d["metadata"]))
     else:
-        data,cfg,p=generate(args.seed,args.device,args.amount,not args.no_roll)
-        meta=describe(data,cfg,p,not args.no_roll)
-        np.savez_compressed(args.out/"streets.npz",beta=data,metadata=json.dumps(meta))
+        roll_amp = (0.0 if args.no_roll else 1.0) if args.roll_amp is None else args.roll_amp
+        data, cfg, p, base, depth, nz_use, ds_use, layer_list = generate(
+            args.seed,
+            args.device,
+            args.amount,
+            roll=not args.no_roll,
+            cloud_type=args.cloud_type,
+            nx=args.nx,
+            ny=args.ny,
+            nz=args.nz,
+            ds=args.dx,
+            roll_amp=roll_amp,
+            roll_bias=args.roll_bias,
+            roll_shift_amp=args.roll_shift,
+            intermittency=args.intermittency,
+            target_fraction=args.target_fraction,
+        )
+        meta = describe(
+            data,
+            cfg,
+            p,
+            roll=roll_amp > 0.0,
+            cloud_type=args.cloud_type,
+            base=base,
+            depth=depth,
+            ds=ds_use,
+            roll_amp=roll_amp,
+            roll_bias=args.roll_bias,
+            roll_shift_amp=args.roll_shift,
+            intermittency=args.intermittency,
+            layer_list=layer_list,
+        )
+        np.savez_compressed(args.out / "streets.npz", beta=data, metadata=json.dumps(meta, ensure_ascii=False))
     if not args.data_only:
-        pack(data,meta,args.out/"CloudStreets_3D.html")
-    print(json.dumps(meta,indent=2))
+        html_name = "CloudStreets_3D.html" if meta.get("cloudType", "streets") == "streets" else f"PhyCloud3D_{meta['cloudType'].replace('+', '_')}.html"
+        pack(data, meta, args.out / html_name, ground_image=args.ground_image)
+    print(json.dumps(meta, indent=2, ensure_ascii=False))
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()

@@ -2,6 +2,7 @@
 import math
 import torch
 import torch.nn.functional as F
+from .config import GROUND_FOG_KINDS
 from .weather import Volume, volume
 
 
@@ -57,7 +58,18 @@ def refine(weather, p, bounds):
             + 1.7 * n(x, y, 4.6 * scale, i + 2, aspect, -0.52 + p.turn)
         )
 
-    amp = {"fog": 0.36, "cirrus": 0.41, "cellular": 0.64, "veil": 0.66}.get(p.kind, 0.83)
+    amp = {
+        "fog": 0.36,
+        "mist": 0.30,
+        "advection": 0.40,
+        "valley": 0.34,
+        "cirrus": 0.41,
+        "cellular": 0.64,
+        "veil": 0.66,
+        "ribbon": 0.62,
+        "waves": 0.58,
+        "open_cell": 0.80,
+    }.get(p.kind, 0.83)
     xx = x + amp * eddy(83).clamp(-31, 31)
     yy = y + amp * eddy(86).clamp(-31, 31)
     rough = 0.105 * n(xx, yy, 11.0 * scale, 89, aspect, p.turn) + 0.07 * n(
@@ -209,7 +221,7 @@ def transfer(clear, weather, layers, left, top):
         zsum += z
         if p.kind == "haze":
             haze += col
-        elif p.kind == "fog":
+        elif p.kind in GROUND_FOG_KINDS:
             fog += col
         chroma = (wavelengths / 0.55) ** (-p.angstrom)
         v, s = col * chroma, sun * chroma
@@ -223,10 +235,15 @@ def transfer(clear, weather, layers, left, top):
         transmitted = 2.0 / (2.0 + (1 - p.g) * v)
         total_up *= transmitted
         scatter_down *= 2.0 / (2.0 + (1 - p.g) * s)
-        if p.kind in ("fog", "haze"):
-            air = clear.new_tensor([0.69, 0.74, 0.80] if p.kind == "haze" else [0.79, 0.81, 0.83])[
-                :, None, None
-            ]
+        if p.kind in GROUND_FOG_KINDS or p.kind == "haze":
+            tint = (
+                [0.69, 0.74, 0.80]
+                if p.kind == "haze"
+                else [0.78, 0.82, 0.86]
+                if p.kind == "mist"
+                else [0.79, 0.81, 0.83]
+            )
+            air = clear.new_tensor(tint)[:, None, None]
             path = path * transmitted + (1.0 - torch.exp(-v)) * air * (0.63 + 0.37 * light)
             # Extinction of ground detail in a fog/aerosol column.
             detail *= torch.exp(-(1 - kappa) * v)

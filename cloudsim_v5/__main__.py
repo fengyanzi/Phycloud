@@ -1,4 +1,4 @@
-"""python -m cloudsim_v5 --types cellular_cumulus veil_cumulus"""
+"""python -m cloudsim_v5 --types cellular_cumulus veil_cumulus mist+streets+cirrus=0.5"""
 import argparse
 from dataclasses import replace
 import hashlib
@@ -9,7 +9,19 @@ import numpy as np
 import torch
 from PIL import Image
 from . import Scene, CLOUD_TYPES, MIXED_RECIPES, iter_tiles, metadata, _device
+from .config import parse_custom_recipe
 from .supervision import audit_rays, check_tile, TRAIN_KEYS
+
+
+def _validate_case(case: str) -> str:
+    if case in CLOUD_TYPES or case in MIXED_RECIPES:
+        return case
+    if "+" in case:
+        parse_custom_recipe(case)
+        return case
+    raise argparse.ArgumentTypeError(
+        f"unknown type {case!r}; choose from {(*CLOUD_TYPES, *MIXED_RECIPES)} or a '+' recipe"
+    )
 
 
 def render_case(image, case, cfg, out, device, labels="train", audit=32, crop=None):
@@ -26,7 +38,8 @@ def render_case(image, case, cfg, out, device, labels="train", audit=32, crop=No
             )
         clear = np.asarray(f)
     meta = metadata(cfg, kind, recipe)
-    work = out / image.stem / case
+    safe_name = case.replace("+", "__").replace("=", "_")
+    work = out / image.stem / safe_name
     work.mkdir(parents=True, exist_ok=True)
     report = work / "scene.json"
     if report.exists():
@@ -80,7 +93,7 @@ def main():
     )
     p.add_argument("--out", type=Path, default=Path("output/v5"))
     p.add_argument(
-        "--types", nargs="+", choices=(*CLOUD_TYPES, *MIXED_RECIPES), default=["cellular_cumulus"]
+        "--types", nargs="+", type=_validate_case, default=["cellular_cumulus"]
     )
     p.add_argument("--device", default="auto")
     p.add_argument("--labels", choices=("none", "train", "full"), default="train")

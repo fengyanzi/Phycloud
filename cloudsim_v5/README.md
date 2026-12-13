@@ -95,3 +95,13 @@ print(loss.item(), {k: v.item() for k, v in details.items()})
 - [C3IEL 三维云场、光学属性与成像过程](https://amt.copernicus.org/articles/15/6221/2022/)
 
 上述文献用于物理公式及方法背景，当前程序独立实现了简化方案。形态参数尚未使用真实云统计量反演或标定。
+
+
+## v6 扩展更新
+
+- 新增 6 类接入三维湿过程与三波段辐射传输的组织先验：`mist`（斑块薄雾）、`advection`（平流雾带）、`valley`（河谷薄雾）、`open_cell`（开放胞状云）、`waves`（波状云列）、`ribbon`（高空薄云带）。
+- `--types` 与 `profiles()` 现已支持非重叠升序自定义 `+` 多层组合语法，例如：
+
+```powershell
+python -m cloudsim_v5 --types mist advection valley open_cell waves "mist=0.65+open_cell+cirrus=0.55" --out output/v6_nadir
+```
