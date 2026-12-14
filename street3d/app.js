@@ -18,28 +18,42 @@ function failure(e){
   $('loading').hidden=false;$('progress').textContent=e.message||e;
   console.error(e);
 }
-function buildDetail3D(seed,size=48){
-  // Tileable 3D Perlin-Worley billow + smooth coherent fBm + curl-offset RGBA8 texture.
+function buildDetail3D(seed,size=64){
+  // Tileable 64^3 C2-smooth Gradient-Perlin + 3-octave Worley + decorrelated curl-warp RGBA8.
   let s=seed>>>0;
   const rand=()=>{s=(Math.imul(1664525,s)+1013904223)>>>0;return s/4294967296;};
-  function makeLattice(n){
-    const g=new Float32Array(n*n*n);
-    for(let i=0;i<g.length;i++)g[i]=rand();
+  // 12 unit-edge Perlin 3D gradient directions (isotropic, zero grid-axis bias).
+  const GRADS=new Float32Array([
+    1,1,0,-1,1,0,1,-1,0,-1,-1,0,
+    1,0,1,-1,0,1,1,0,-1,-1,0,-1,
+    0,1,1,0,-1,1,0,1,-1,0,-1,-1
+  ]);
+  function makeGrad(n){
+    const g=new Uint8Array(n*n*n);
+    for(let i=0;i<g.length;i++)g[i]=(rand()*12)|0;
     return g;
   }
-  function sampleLattice(g,n,x,y,z){
+  function perlin3(g,n,x,y,z){
     const fx=x*n,fy=y*n,fz=z*n;
     const x0=Math.floor(fx)%n,y0=Math.floor(fy)%n,z0=Math.floor(fz)%n;
     const x1=(x0+1)%n,y1=(y0+1)%n,z1=(z0+1)%n;
-    let tx=fx-Math.floor(fx),ty=fy-Math.floor(fy),tz=fz-Math.floor(fz);
-    tx=tx*tx*(3-2*tx);ty=ty*ty*(3-2*ty);tz=tz*tz*(3-2*tz);
+    const dx=fx-Math.floor(fx),dy=fy-Math.floor(fy),dz=fz-Math.floor(fz);
+    const ux=dx*dx*dx*(dx*(dx*6-15)+10);
+    const uy=dy*dy*dy*(dy*(dy*6-15)+10);
+    const uz=dz*dz*dz*(dz*(dz*6-15)+10);
     const n2=n*n;
-    const c000=g[z0*n2+y0*n+x0],c100=g[z0*n2+y0*n+x1],c010=g[z0*n2+y1*n+x0],c110=g[z0*n2+y1*n+x1];
-    const c001=g[z1*n2+y0*n+x0],c101=g[z1*n2+y0*n+x1],c011=g[z1*n2+y1*n+x0],c111=g[z1*n2+y1*n+x1];
-    const c00=c000+(c100-c000)*tx,c10=c010+(c110-c010)*tx;
-    const c01=c001+(c101-c001)*tx,c11=c011+(c111-c011)*tx;
-    const c0=c00+(c10-c00)*ty,c1=c01+(c11-c01)*ty;
-    return c0+(c1-c0)*tz;
+    const dot=(ix,iy,iz,ax,ay,az)=>{
+      const k=g[iz*n2+iy*n+ix]*3;
+      return GRADS[k]*ax+GRADS[k+1]*ay+GRADS[k+2]*az;
+    };
+    const c000=dot(x0,y0,z0,dx,dy,dz),c100=dot(x1,y0,z0,dx-1,dy,dz);
+    const c010=dot(x0,y1,z0,dx,dy-1,dz),c110=dot(x1,y1,z0,dx-1,dy-1,dz);
+    const c001=dot(x0,y0,z1,dx,dy,dz-1),c101=dot(x1,y0,z1,dx-1,dy,dz-1);
+    const c011=dot(x0,y1,z1,dx,dy-1,dz-1),c111=dot(x1,y1,z1,dx-1,dy-1,dz-1);
+    const c00=c000+(c100-c000)*ux,c10=c010+(c110-c010)*ux;
+    const c01=c001+(c101-c001)*ux,c11=c011+(c111-c011)*ux;
+    const c0=c00+(c10-c00)*uy,c1=c01+(c11-c01)*uy;
+    return .5+.5*clamp((c0+(c1-c0)*uz)*1.18,-1,1);
   }
   function makeWorleyPts(n){
     const pts=new Float32Array(n*n*n*3);
@@ -52,22 +66,25 @@ function buildDetail3D(seed,size=48){
     let minD=10;
     const n2=n*n;
     for(let dz=-1;dz<=1;dz++){
-      const cz=(iz+dz+n)%n;
+      const cz=(iz+dz+n)%n,oz=iz+dz-fz;
       for(let dy=-1;dy<=1;dy++){
-        const cy=(iy+dy+n)%n;
+        const cy=(iy+dy+n)%n,oy=iy+dy-fy;
+        const row=cz*n2+cy*n;
         for(let dx=-1;dx<=1;dx++){
           const cx=(ix+dx+n)%n;
-          const idx=(cz*n2+cy*n+cx)*3;
-          const px=ix+dx+pts[idx]-fx,py=iy+dy+pts[idx+1]-fy,pz=iz+dz+pts[idx+2]-fz;
+          const idx=(row+cx)*3;
+          const px=ix+dx+pts[idx]-fx,py=oy+pts[idx+1],pz=oz+pts[idx+2];
           const d=px*px+py*py+pz*pz;
           if(d<minD)minD=d;
         }
       }
     }
-    return clamp(1-Math.sqrt(minD)*1.05,0,1);
+    return clamp(1-Math.sqrt(minD)*1.04,0,1);
   }
-  const wPts1=makeWorleyPts(4),wPts2=makeWorleyPts(8);
-  const gA=makeLattice(6),gB=makeLattice(12),gC=makeLattice(8),gD=makeLattice(8);
+  const wPts1=makeWorleyPts(5),wPts2=makeWorleyPts(10);
+  const pWisp1=makeGrad(6),pWisp2=makeGrad(12),pWisp3=makeGrad(24);
+  const pCurlX1=makeGrad(6),pCurlX2=makeGrad(12);
+  const pCurlY1=makeGrad(6),pCurlY2=makeGrad(12);
   const out=new Uint8Array(size*size*size*4);
   let p=0;
   for(let z=0;z<size;z++){
@@ -76,13 +93,14 @@ function buildDetail3D(seed,size=48){
       const fy=y/size;
       for(let x=0;x<size;x++){
         const fx=x/size;
-        const w1=worley(wPts1,4,fx,fy,fz),w2=worley(wPts2,8,fx,fy,fz);
-        const billow=clamp(.68*w1+.32*w2,0,1);
-        const fbm=clamp(.64*sampleLattice(gA,6,fx,fy,fz)+.36*sampleLattice(gB,12,fx,fy,fz),0,1);
-        const cx=sampleLattice(gC,8,fx,fy,fz);
-        const cy=sampleLattice(gD,8,fx,fy,fz);
+        const w1=worley(wPts1,5,fx,fy,fz),w2=worley(wPts2,10,fx,fy,fz);
+        const f1=perlin3(pWisp1,6,fx,fy,fz),f2=perlin3(pWisp2,12,fx,fy,fz),f3=perlin3(pWisp3,24,fx,fy,fz);
+        const wisp=clamp(.52*f1+.31*f2+.17*f3,0,1);
+        const billow=clamp(.58*w1+.28*w2+.14*f2,0,1);
+        const cx=clamp(.65*perlin3(pCurlX1,6,fx,fy,fz)+.35*perlin3(pCurlX2,12,fx,fy,fz),0,1);
+        const cy=clamp(.65*perlin3(pCurlY1,6,fx,fy,fz)+.35*perlin3(pCurlY2,12,fx,fy,fz),0,1);
         out[p++]=Math.round(billow*255);
-        out[p++]=Math.round(fbm*255);
+        out[p++]=Math.round(wisp*255);
         out[p++]=Math.round(cx*255);
         out[p++]=Math.round(cy*255);
       }
@@ -137,7 +155,7 @@ function setup(){
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_S,gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_T,gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_R,gl.REPEAT);
-  const det=buildDetail3D(scene.seed+7919,48);
+  const det=buildDetail3D(scene.seed+7919,64);
   gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,det.size,det.size,det.size,0,gl.RGBA,gl.UNSIGNED_BYTE,det.data);
   groundTex=makeTexture(5,false,gl.RGBA8,gl.RGBA,new Uint8Array([12,48,74,255]),false,1,1);
   const groundData=$('groundData')?.textContent?.trim();
@@ -168,7 +186,7 @@ function lightWorker(){
     const lut=new Float32Array(256);
     for(let i=0;i<256;i++)lut[i]=scale*(i/255)**2*gain*dz;
     const inv=1/sun[2];
-    const multiSun=t=>.56*Math.exp(-.85*t)+.32*Math.exp(-.22*t)+.12*Math.exp(-.055*t);
+    const multiSun=t=>.52*Math.exp(-.95*t)+.34*Math.exp(-.24*t)+.14*Math.exp(-.055*t);
     const multiSky=t=>.55*Math.exp(-.32*t)+.45*Math.exp(-.09*t);
     for(let z=nz-1;z>=0;--z){
       const ox=pad-(z+.5)*a,oy=pad-(z+.5)*b;
@@ -204,7 +222,7 @@ function lightWorker(){
     // Soft diffuse sky penumbra on ground shadow (matches atmospheric scattering).
     const direct=new Float32Array(mw*mh);
     const tmp=new Float32Array(mw*mh);
-    for(let i=0;i<direct.length;i++)direct[i]=Math.exp(-ground[i]);
+    for(let i=0;i<direct.length;i++)direct[i]=.78*Math.exp(-.42*ground[i])+.22*Math.exp(-.16*ground[i]);
     const r=2,win=2*r+1;
     for(let y=0;y<mh;y++){
       const row=y*mw;
@@ -222,7 +240,7 @@ function lightWorker(){
       for(let y=0;y<mh;y++){
         const idx=y*mw+x;
         const soft=acc/win;
-        mask[idx]=Math.round(255*(.72*direct[idx]+.28*soft));
+        mask[idx]=Math.round(255*(.78*direct[idx]+.22*soft));
         const yAdd=Math.min(mh-1,y+r+1),ySub=Math.max(0,y-r);
         acc+=tmp[yAdd*mw+x]-tmp[ySub*mw+x];
       }

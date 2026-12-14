@@ -1,3 +1,28 @@
+## v8.1 (True 3D Volumetric Cauliflower Geometry, Zero Vertical Curtains & Expanded Cloud Regimes)
+
+- **`street3d/ref_morph.py` — True 3D Support-Coupled Volumetric Sculpture**:
+  - Replaced v8.0's straight vertical extrusion + hard column normalization (which created vertical curtain/pillar sidewalls on low-angle 3D views) with multi-scale horizontal support-coupled tower heights (`sup_sm`, `sup_md`, `sup_lg`): isolated fragments remain shallow and plump (`12–24%` depth), broad shoulders form rounded cumulus mounds, and only wide dense updraft cores rise into stepped hemispherical cauliflower turrets (`congestus`).
+  - Added 3D height-varying multi-octave curl displacement (`_noise3d_multi`) and quadratic dome level-set contraction (`dome_mask`) so cloud flanks taper smoothly inward with altitude from a flat-ish LCL base to rounded cauliflower domes — eliminating both vertical curtains and flat rectangular slab artifacts.
+  - Replaced hard per-column `tau_2d / col_sum` renormalization with soft-clamped optical-depth calibration (`soft_floor = max(0.18, 0.06 * tau_ref)`, `col_gain <= 3.2`) plus bounded global `mean_tau` scaling (`<= 1.85`), preserving soft feathered edges and authentic 3D overhangs.
+  - Expanded `REF_MORPH_KINDS` to 13 cloud regimes, adding wave-band globular `altocumulus` and fine-rippled `cirrocumulus` alongside `cumulus`, `congestus`, `broken_stratocumulus`, `stratocumulus`, `stratus`, `stratocumulus_castellanus`, `stratocumulus_cumulogenitus`, `wispy`, `floccus`, `thin`, and `cirrus`.
+- **`street3d/viewer.html`**: Updated HUD badge to `v8.1`.
+
+## v8.0 (Macroscopic Morphology, Spatial Distribution & Density Aligned to `cloudsim_reference`)
+
+- **Reference-Aligned 3D Morphology Engine (`street3d/ref_morph.py`, `street3d/build.py`)**: Ported `cloudsim_reference/cloudsim/fields.py`'s macroscopic morphology architecture directly into `street3d` for `cumulus`, `congestus`, `broken_stratocumulus`, `stratocumulus`, `stratus`, `stratocumulus_castellanus`, `stratocumulus_cumulogenitus`, `wispy`, `floccus`, `thin`, and `cirrus`:
+  - Flat-topped mesoscale cluster pedestal (`0.42 * tanh(1.6 * macro_carved) - 0.75 * clamp(-macro_carved - 0.10, 0)`) carving clear-sky corridors without flooding cluster interiors into giant slabs;
+  - 4-scale Fourier power-law puff hierarchy (`p1 + p2 + billow_lg + billow_md`) + boundary/saddle fractal cotton tearing (`edge_tear`) + 2-stage strain-limited diffeomorphic `warp` (`MAX_STRAIN = 0.6`);
+  - Quantile-calibrated coverage & two-component continuous skirt-to-core optical depth profile (`0.28 * skirt + 0.72 * deep_body * ridge_mod`);
+  - True 3D volumetric extrusion via `_convective_relative_height` + `_competing_caps_2d` domes + 3D internal billow modulation and upper-level wind shear, preserving exact column optical depth `sum_z(beta) * dz == tau_2d`.
+- **Photometric & Semi-Transparency Alignment (`street3d/volume.glsl`, `street3d/app.js`)**: Decoupled two-stream `visExt` from 3D `reliefW`, calibrated neutral cotton-white crowns (`bodyLuma = (cloudAmb + 0.74 * litTerm) * (0.94 + 0.10 * sun.z)`) with sculpted pearl-grey leeward folds, `micro_tint`, and crisp `f = 0.18` / `r = 2` ground shadows.
+
+## v7.5 (Aligned to `cloudsim_reference`)
+
+- **Two-Stream Semi-Transparency Decoupled from 3D Relief (`street3d/volume.glsl`)**: Decoupled visual extinction `visExt = mix(0.18, 0.78, smoothstep(0.003, 0.032, beta))` from 3D dome relief weight `reliefW = 1 - exp(-beta * 125)`, matching `cloudsim_reference` two-stream translucent skirts (`0 < tau < 8.5`) and opaque updraft cores (`tau > 8.5`).
+- **Clean Cotton Lighting & Micro-Tint (`street3d/volume.glsl`)**: Replaced dark blue shadow bounce with neutral pearl-grey multiple-scattering ambient (`cloudAmb = (0.22 + 0.12 * skyVis) * ao`), strong central-difference macro slope shading (`[0.42, 1.30]`), two-scale directional sun-derivative micro-billow relief, short-range up-sun turret screening (`screenShade`), `cloudsim_reference` warm-crest / pearl-fold `micro_tint`, and `knee = 0.85` soft-clip roll-off.
+- **Competing-Caps Cauliflower Domes (`street3d/build.py`)**: Ported `_competing_caps_2d` (overlapping convective domes with U-shaped inter-puff notches from `cloudsim_reference/cloudsim/fields.py`) into `_sculpt_convective` and `_sculpt_stratocumulus` while preserving float32 `beta` and Beer-Lambert invariants.
+- **Crisp Reference-Aligned Ground Shadows (`street3d/app.js`, `street3d/volume.glsl`)**: Aligned ground irradiance to `f * sky + (1 - f) * sun * t_down` (`f = 0.18`, `sky = (0.88, 0.96, 1.08)`) with crisp `r = 2` penumbra (`0.78 * direct + 0.22 * soft`).
+
 # 新版物理仿真问题记录与迭代方向
 
 记录日期：2026-12-13（已更新 v6.3 迭代进展）
@@ -43,3 +68,11 @@ PhyCloud 已将原有分散的 `cloudsim_v5/`、`street3d/` 与历史 `cloudatla
 1. **恢复平流扩散抹平的高频分形轮廓（`street3d/build.py`）**：新增 `_fractal_3d`（4 倍频三维湍流直至体素奈奎斯特尺度），对云体施加多尺度三维域扭曲与中尺度菜花团瓣隆起，消除平滑“棉花糖/喷枪块”感。
 2. **窄幅半透明撕裂外缘（约 15–25% 宽度）与层次化碎云（`street3d/build.py`）**：收缩外缘门控 `rim_mask` 仅作用于窄幅半透明边缘，结合高对比度分形撕裂（`sigmoid(2.65 * fbm_rim)`）与厚核增益（`core_boost`），使明亮致密云核与细碎半透明云边清晰衔接；提高 `_add_3d_fractus` 阈值形成离散层次化伴生碎云。
 3. **锐利地表投影与三倍频边缘着色（`street3d/app.js`、`street3d/volume.glsl`）**：收紧地表云影半影模糊（`r=2`, `0.72 direct + 0.28 soft`）并增强直射阴影深度；着色器升级为三倍频 `uDetail` 窄缘分形雕刻，显著拉近三维仿真与真实高分遥感云图（及二维基准）的形态拟真度。
+### v7.3 — 精细梯度噪声微结构与 Delta-Eddington 半透明物理对齐（2026-12-14）
+1. **Delta-Eddington 前向散射相似性透射率（`street3d/volume.glsl`、`street3d/app.js`）**：修正三维体渲染中薄云直接使用各向同性 $\exp(-\tau)$ 导致 $\tau \in [0.2, 2.5]$ 区域过早变实、半透明感偏弱的物理偏差；引入随密度平滑过渡的相似性有效消光 `visExt = mix(0.36, 0.82, coreSolid)`，使半透明薄纱与云缘透射曲线与二维参考仿真（`cloudsim_v5/transport.py`）一致，同时保持厚云核完全实心明亮；同步柔化薄云边缘 Beer-Powder 衰减（`0.24 -> 0.10`）、加入薄缘天光提亮与相似性双指数地表阴影。
+2. **64³ C2 梯度 Perlin-Worley 纹理与四倍频去相关微结构（`street3d/app.js`、`street3d/volume.glsl`）**：将 `uDetail` 从 48³ 值噪声升级为 64³ 五次平滑 3D 梯度 Perlin + 双倍频 Worley + 独立去相关双通道卷曲扰动纹理，消除值噪声网格块感与通道复用条纹；着色器升级为四倍频高频微丝采样（最高 `wp * 8.10`，覆盖 ~20 m 细丝）与自适应空域跳过/云内细步长步进，修复厚核体积法线计算中将已调制 `signal` 与未调制 `uField` 相减导致的斜向颗粒噪点（改为未调制场中心差分宏观法线）。
+3. **无体素颗粒感的柔和羽化与流场扭曲碎云（`street3d/build.py`）**：将三维体场 `_fractal_3d` 截止波长提高至 `1.65 * ds` 以消除体素奈奎斯特尺度粗颗粒（将 20–40 m 细微丝缕交由 64³ GPU 细节纹理平滑呈现）；放宽并柔化边缘羽化门控与 `_add_3d_fractus` 微分同胚流场扭曲及软阈值，使云核细腻绵密、外缘与伴生碎云呈现丝滑半透明过渡。
+### v7.4 — 强化三维立体起伏、菜花微泡自阴影与快饱和半透明解耦（2026-12-14）
+1. **快饱和 Delta-Eddington 半透明解耦（`street3d/volume.glsl`）**：将核心致密权重从 `1 - exp(-beta * 42)` 提升至 `1 - exp(-beta * 145)`，使仅在真正稀薄的外缘与碎云（$\beta < 0.006$）呈现丝滑半透明，而中等厚度积云塔与云核迅速饱和为致密立体云体，彻底消除 v7.3 中段云体发虚、立体感变平的问题。
+2. **三维立体光影与定向微泡自阴影重构（`street3d/volume.glsl`、`street3d/build.py`）**：恢复云顶菜花穹顶起伏与厚核团瓣对比（`dome_warp` 提升至 `46 m` / `40 m`）；着色器在未调制中心差分宏观法线（`slopeMod` 扩展至 `[0.58, 1.24]`）基础上，新增沿太阳方向采样的 `uDetail` Worley 定向微泡导数自阴影（`microRelief`）与缝隙环境光遮蔽（`ao`），显著增强暖白受光顶与冷蓝灰背光侧的立体对比。
+3. **平衡地表云影高度感（`street3d/app.js`、`street3d/volume.glsl`）**：调整地表云影环境光为 `0.24`、半影扩散 `r=3`（`0.64 direct + 0.36 soft`），兼顾逼真柔边与强烈的三维悬浮高度感。

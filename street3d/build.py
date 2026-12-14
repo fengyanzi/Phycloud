@@ -26,6 +26,7 @@ from cloudsim_v5.config import (
     profiles,
 )
 from cloudsim_v5.weather import Weather, volume
+from .ref_morph import REF_MORPH_KINDS, build_ref_3d_layer
 
 ROOT = Path(__file__).resolve().parent
 NX, NY, NZ = 768, 576, 40
@@ -110,11 +111,49 @@ def _fractal_3d(x, y, z, wavelengths, weights, seed, device, lx, ly, depth, ds):
     acc = None
     w_sum = 0.0
     for idx, (wl, wt) in enumerate(zip(wavelengths, weights)):
-        wl_eff = max(ds * 1.15, float(wl))
+        wl_eff = max(ds * 1.35, float(wl))
         term = eddies(x, y, z, wl_eff, seed + idx * 17, device, lx, ly, depth) * wt
         acc = term if acc is None else (acc + term)
         w_sum += wt * wt
     return acc / max(1e-6, math.sqrt(w_sum))
+
+
+def _competing_caps_2d(ny: int, nx: int, pitch_vox: float, seed: int, device) -> torch.Tensor:
+    """Finite overlapping convective domes with U-shaped notches where updrafts meet.
+
+    Ported from cloudsim_reference/cloudsim/fields.py (_competing_caps) to give 3D
+    cloud tops authentic cauliflower turret crowns and soft inter-puff saddles.
+    """
+    pitch = max(3.0, float(pitch_vox))
+    rows = math.ceil(ny / pitch)
+    cols = math.ceil(nx / pitch)
+    gh = min(ny, max(32, math.ceil(12.0 * ny / pitch)))
+    gw = min(nx, max(32, math.ceil(12.0 * nx / pitch)))
+    rng = np.random.default_rng(int(seed))
+    props = torch.as_tensor(rng.random((rows + 2, cols + 2, 4), dtype=np.float32), device=device)
+    xpos = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) * (nx / gw / pitch)
+    ypos = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) * (ny / gh / pitch)
+    col = xpos.long().clamp_max(cols - 1)
+    row = ypos.long().clamp_max(rows - 1)
+    local_x = xpos - col
+    local_y = (ypos - row)[:, None]
+    highest = torch.zeros((gh, gw), device=device, dtype=torch.float32)
+    second = torch.zeros_like(highest)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            params = props[(row + 1 + dy)[:, None], col + 1 + dx]
+            radius = 0.57 + 0.46 * params[..., 2]
+            ox = (local_x - dx - 0.06 - 0.88 * params[..., 0]) / radius
+            oy = (local_y - dy - 0.06 - 0.88 * params[..., 1]) / radius
+            peak = (0.69 + 0.40 * params[..., 3]) * (1.0 - ox.square() - oy.square()).clamp_min(0.0).square()
+            second = torch.maximum(second, torch.minimum(highest, peak))
+            highest = torch.maximum(highest, peak)
+    s_t = (second / 0.38).clamp(0.0, 1.0)
+    s_smooth = s_t * s_t * (3.0 - 2.0 * s_t)
+    notch = torch.exp(-((highest - second) / 0.19).square()) * s_smooth
+    relief = highest * (1.0 - 0.52 * notch)
+    out = F.interpolate(relief[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0]
+    return (out - out.mean()) / out.std().clamp_min(1e-6)
 
 
 def _blur2d(field, sigma_vox):
@@ -186,21 +225,24 @@ def _add_3d_fractus(
             continue
         taper = _organic_taper(x, y, lx, ly, ds, seed + 17, device, span=260.0, margin=24.0, jitter=95.0)
         z0 = torch.zeros((1, 1, 1), device=device, dtype=x.dtype)
+        # Diffeomorphic flow warp for organic wind-drawn semi-transparent fractus wisps
+        fw_x = x + 18.0 * eddies(x, y, z0, 210.0, seed + 809, device, lx, ly, depth)
+        fw_y = y + 18.0 * eddies(x, y, z0, 210.0, seed + 810, device, lx, ly, depth)
         patch_gate = torch.sigmoid(
-            2.1 * eddies(x, y, z0, 340.0, seed + 811, device, lx, ly, depth) - 0.18
+            1.85 * eddies(fw_x, fw_y, z0, 360.0, seed + 811, device, lx, ly, depth) - 0.12
         )
-        # Multi-scale crisp fractal shreds down to voxel scale
+        # Smooth multi-scale semi-transparent shreds (sub-voxel filaments added by 64^3 GPU detail)
         shred_sig = _fractal_3d(
-            x, y, z, (110.0, 50.0, 24.0, 14.0), (0.48, 0.36, 0.26, 0.16), seed + 812, device, lx, ly, depth, ds
+            fw_x, fw_y, z, (130.0, 62.0, 32.0), (0.54, 0.36, 0.22), seed + 812, device, lx, ly, depth, ds
         )
-        # Higher threshold + crisp onset creates distinct semi-transparent fragments
+        # Gentle softplus onset matches cloudsim_v5/transport.py feathery translucent cloudlets
         fractus_3d = (
             patch_gate
             * h_slice
             * taper
-            * (0.36 * F.softplus((shred_sig - 0.72) / 0.20) - 0.012).clamp_min(0.0)
+            * (0.32 * F.softplus((shred_sig - 0.50) / 0.26) - 0.018).clamp_min(0.0)
         )
-        fractus_beta = 1.65 * loading * strength * fractus_3d * z_env
+        fractus_beta = 1.75 * loading * strength * fractus_3d * z_env
         field[:, row : row + y.shape[1]] += fractus_beta
     return field
 
@@ -265,6 +307,10 @@ def _sculpt_convective(
     f = z / depth
     z_lcl_base = 0.075 * depth
     beta_core = max(1e-4, 0.018 * loading * strength)
+    caps_2d = (
+        0.65 * _competing_caps_2d(ny, nx, max(4.0, 145.0 / ds), seed + 641, device)
+        + 0.35 * _competing_caps_2d(ny, nx, max(3.0, 68.0 / ds), seed + 642, device)
+    )
 
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
@@ -281,8 +327,8 @@ def _sculpt_convective(
         lcl_wave = eddies(x, y, z[:1], 950.0, seed + 620, device, lx, ly, depth)[0]
         z_lcl = z_lcl_base + 12.0 * torch.tanh(lcl_wave * 0.65)
 
-        macro_w = 0.42 + 0.58 * em_slice
-        fine_w = 0.28 + 0.88 * em_slice
+        macro_w = 0.38 + 0.62 * em_slice
+        fine_w = 0.10 + 0.94 * em_slice
         roll_disp = (
             roll_shift_amp * torch.sin(2.0 * math.pi * y / spacing) * torch.sin(math.pi * f)
             if roll_shift_amp != 0.0
@@ -291,12 +337,16 @@ def _sculpt_convective(
         xx = x - 86.0 * f + macro_w * (14.0 + 34.0 * f) * wx_macro + fine_w * 20.0 * wx_fine
         yy = y + roll_disp + macro_w * (14.0 + 32.0 * f) * wy_macro + fine_w * 19.0 * wy_fine
 
-        # Cauliflower turret domes: distinct rounded convective buds on cloud tops
-        lobe_3d = _fractal_3d(x, y, z, (135.0, 64.0, 32.0), (0.62, 0.42, 0.22), seed + 640, device, lx, ly, depth, ds)
+        # Cauliflower turret domes: 3D fractal buds + cloudsim_reference competing-caps with U-notches
+        caps_slice = caps_2d[row : row + y.shape[1]][None]
+        lobe_3d = (
+            0.58 * _fractal_3d(x, y, z, (135.0, 64.0, 32.0), (0.62, 0.42, 0.22), seed + 640, device, lx, ly, depth, ds)
+            + 0.42 * caps_slice
+        )
         local_depth = (r_slice * depth).clamp_min(0.22 * depth)
         h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
         dome_scale = 1.18 if tall_turret else 0.96
-        dome_warp = dome_scale * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * 38.0 * lobe_3d
+        dome_warp = dome_scale * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * 46.0 * lobe_3d
         zz = z_lcl + h_norm * (0.93 * depth) + dome_warp
 
         coord = torch.stack(
@@ -313,16 +363,16 @@ def _sculpt_convective(
         base_gate = torch.sigmoid((z - z_lcl) / 13.0)
         cap_gate = torch.sigmoid((1.04 - h_norm + 0.16 * lobe_3d) * 6.2)
 
-        # Narrow (~15-25%) tattered semi-transparent rim + crisp high-contrast cauliflower core
-        fbm_rim = _fractal_3d(x, y, z, (95.0, 44.0, 21.0, 12.0), (0.44, 0.36, 0.28, 0.18), seed + 670, device, lx, ly, depth, ds)
-        # rim_mask is high ONLY on the narrow outer semi-transparent skirt, near 0 inside solid cores
-        rim_mask = torch.exp(-work / (0.62 * beta_core)) * (0.35 + 0.65 * em_slice)
-        # Sharp fractal inlets & wispy semi-transparent tendrils on the narrow rim
-        tatter = torch.sigmoid(2.65 * (fbm_rim + 0.06))
-        rim_carve = (1.0 - 0.86 * rim_mask) + 0.86 * rim_mask * (1.35 * tatter)
+        # Continuous feathery semi-transparent outer skirt + silky creamy cauliflower core
+        fbm_rim = _fractal_3d(x, y, z, (115.0, 54.0, 28.0), (0.48, 0.36, 0.24), seed + 670, device, lx, ly, depth, ds)
+        # rim_mask covers the translucent skirt smoothly without hard cutoff
+        rim_mask = torch.exp(-work / (0.85 * beta_core)) * (0.28 + 0.72 * em_slice)
+        # Feathery modulation aligned with cloudsim_v5/transport.py (preserves gossamer semi-transparency)
+        feather = torch.sigmoid(1.75 * (fbm_rim + 0.14)) * 1.38
+        rim_carve = (1.0 - 0.78 * rim_mask) + 0.78 * rim_mask * feather
 
-        # Inside cores: bold cauliflower lobe density relief + bright crisp optical thickness
-        core_lobe = torch.exp((0.24 * lobe_3d * cm_slice + 0.16 * fbm_rim * em_slice).clamp(-0.65, 0.55))
+        # Creamy macro lobes inside cores (avoids coarse interior noise), rich texture on edges
+        core_lobe = torch.exp((0.24 * lobe_3d * cm_slice + 0.15 * fbm_rim * em_slice).clamp(-0.62, 0.52))
         core_boost = 1.0 + 0.34 * (1.0 - rim_mask) * cm_slice
 
         # Gently taper upper flanks so convective towers narrow naturally toward cauliflower tops
@@ -393,6 +443,10 @@ def _sculpt_stratocumulus(
     amp_xy = 0.28 if is_lent else (0.58 if is_cast else 0.48)
     beta_core = max(1e-4, 0.017 * loading * strength)
     rim_strength = 0.40 if is_lent else 0.84
+    caps_2d = (
+        0.68 * _competing_caps_2d(ny, nx, max(4.0, 165.0 / ds), seed + 646, device)
+        + 0.32 * _competing_caps_2d(ny, nx, max(3.0, 76.0 / ds), seed + 647, device)
+    )
 
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
@@ -408,16 +462,20 @@ def _sculpt_stratocumulus(
         lcl_w = eddies(x, y, z[:1], 1100.0, seed + 625, device, lx, ly, depth)[0]
         z_lcl = z_lcl_base + 14.0 * torch.tanh(lcl_w * 0.65)
 
-        macro_w = amp_xy * (0.38 + 0.62 * em_slice)
-        fine_w = amp_xy * (0.24 + 0.90 * em_slice)
+        macro_w = amp_xy * (0.36 + 0.64 * em_slice)
+        fine_w = amp_xy * (0.10 + 0.94 * em_slice)
         xx = x - 44.0 * f + macro_w * (14.0 + 28.0 * f) * wx_macro + fine_w * 20.0 * wx_fine
         yy = y + macro_w * (14.0 + 26.0 * f) * wy_macro + fine_w * 18.0 * wy_fine
 
-        lobe_3d = _fractal_3d(x, y, z, (155.0, 74.0, 36.0), (0.65, 0.40, 0.20), seed + 645, device, lx, ly, depth, ds)
+        caps_slice = caps_2d[row : row + y.shape[1]][None]
+        lobe_3d = (
+            0.60 * _fractal_3d(x, y, z, (155.0, 74.0, 36.0), (0.65, 0.40, 0.20), seed + 645, device, lx, ly, depth, ds)
+            + 0.40 * caps_slice
+        )
         local_depth = (r_slice * depth).clamp_min(0.26 * depth)
         h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
         dome_amp = 0.72 if is_lent else (1.12 if is_cast else 0.92)
-        dome_warp = dome_amp * (0.16 + 0.84 * h_norm.clamp(0.0, 1.0)) * 32.0 * lobe_3d
+        dome_warp = dome_amp * (0.16 + 0.84 * h_norm.clamp(0.0, 1.0)) * 40.0 * lobe_3d
         zz = z_lcl + h_norm * (0.91 * depth) + dome_warp
 
         coord = torch.stack(
@@ -434,13 +492,13 @@ def _sculpt_stratocumulus(
         base_gate = torch.sigmoid((z - z_lcl) / 15.0)
         cap_gate = torch.sigmoid((1.04 - h_norm + 0.14 * lobe_3d) * 5.8)
 
-        fbm_rim = _fractal_3d(x, y, z, (105.0, 48.0, 23.0, 13.0), (0.44, 0.36, 0.28, 0.18), seed + 675, device, lx, ly, depth, ds)
-        rim_mask = torch.exp(-work / (0.60 * beta_core)) * (0.32 + 0.68 * em_slice)
-        tatter = torch.sigmoid((1.8 if is_lent else 2.55) * (fbm_rim + 0.06))
-        rim_carve = (1.0 - rim_strength * rim_mask) + rim_strength * rim_mask * (1.32 * tatter)
+        fbm_rim = _fractal_3d(x, y, z, (120.0, 56.0, 30.0), (0.48, 0.36, 0.24), seed + 675, device, lx, ly, depth, ds)
+        rim_mask = torch.exp(-work / (0.85 * beta_core)) * (0.26 + 0.74 * em_slice)
+        feather = torch.sigmoid((1.45 if is_lent else 1.75) * (fbm_rim + 0.14)) * 1.36
+        rim_carve = (1.0 - (0.36 if is_lent else 0.76) * rim_mask) + (0.36 if is_lent else 0.76) * rim_mask * feather
 
-        core_lobe = torch.exp(((0.10 if is_lent else 0.18) * lobe_3d * cm_slice + (0.08 if is_lent else 0.14) * fbm_rim * em_slice).clamp(-0.6, 0.5))
-        core_boost = 1.0 + 0.24 * (1.0 - rim_mask) * cm_slice
+        core_lobe = torch.exp(((0.10 if is_lent else 0.20) * lobe_3d * cm_slice + (0.08 if is_lent else 0.14) * fbm_rim * em_slice).clamp(-0.60, 0.50))
+        core_boost = 1.0 + 0.28 * (1.0 - rim_mask) * cm_slice
 
         field[:, row : row + work.shape[1]] = (
             work * taper * base_gate * cap_gate * rim_carve * core_lobe * core_boost
@@ -551,9 +609,9 @@ def _sculpt_general(
             rough_edge = 0.14 * q + 0.12 * r + 0.10 * fine
             gain = torch.exp((cm_slice * rough_core + em_slice * rough_edge - 0.01).clamp(-0.6, 0.5))
             if use_feather:
-                rim_mask = torch.exp(-work / (0.60 * beta_core)) * (0.30 + 0.70 * em_slice)
-                tatter = torch.sigmoid(2.35 * (fbm_rim + 0.06))
-                edge_mod = (1.0 - rim_strength * rim_mask) + rim_strength * rim_mask * (1.32 * tatter)
+                rim_mask = torch.exp(-work / (0.85 * beta_core)) * (0.26 + 0.74 * em_slice)
+                feather = torch.sigmoid(1.70 * (fbm_rim + 0.14)) * 1.36
+                edge_mod = (1.0 - rim_strength * rim_mask) + rim_strength * rim_mask * feather
             else:
                 edge_mod = 1.0
 
@@ -640,71 +698,86 @@ def _generate_once(
         if idx == 0:
             primary_p = p
 
-        # Compute each layer on its native vertical slice count then sample onto the exact world grid
-        # (handles coarser 1.75*ds layers like cirrus/cirrostratus/anvil/haze cleanly without shape mismatch).
-        raw_layer = torch.empty((nz_use, ny, nx), device=device)
-        xg = torch.arange(nx, device=device, dtype=torch.float32) * ds
-        for row in range(0, ny, 96):
-            h = min(96, ny - row)
-            vol = volume(weather, p, (0.0, row * ds, (nx - 1) * ds, (row + h - 1) * ds))
-            if abs(vol.ds - ds) < 1e-6 and vol.beta.shape[1] >= 2 + h and vol.beta.shape[2] >= 2 + nx:
-                raw_layer[:, row : row + h] = vol.beta[:, 2 : 2 + h, 2 : 2 + nx]
-            else:
-                yg = (torch.arange(h, device=device, dtype=torch.float32) + row) * ds
-                yy_s, xx_s = torch.meshgrid(yg, xg, indexing="ij")
-                vh, vw = vol.beta.shape[-2:]
-                gx = (xx_s - vol.left) * (2.0 / max(1e-6, vol.ds * (vw - 1))) - 1.0
-                gy = (yy_s - vol.top) * (2.0 / max(1e-6, vol.ds * (vh - 1))) - 1.0
-                grid_xy = torch.stack((gx, gy), dim=-1)[None]
-                raw_layer[:, row : row + h] = F.grid_sample(
-                    vol.beta[None], grid_xy, mode="bilinear", align_corners=True, padding_mode="border"
-                )[0]
-
-        if p.kind in CONVECTIVE_KINDS:
-            sculpted = _sculpt_convective(
-                raw_layer,
+        if p.kind in REF_MORPH_KINDS:
+            sculpted = build_ref_3d_layer(
+                p.kind,
                 nx=nx,
                 ny=ny,
                 nz=nz_use,
                 ds=ds,
                 depth=p.depth if len(layer_list) > 1 else depth,
+                amount=amount,
+                strength=cfg.strength * p.loading,
                 seed=seed + 131 * idx,
                 device=device,
-                roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
-                spacing=SPACING,
-                tall_turret=p.kind == "congestus",
-                loading=p.loading,
-                strength=cfg.strength,
-            )
-        elif p.kind in STRATOCUMULUS_KINDS:
-            sculpted = _sculpt_stratocumulus(
-                raw_layer,
-                nx=nx,
-                ny=ny,
-                nz=nz_use,
-                ds=ds,
-                depth=p.depth if len(layer_list) > 1 else depth,
-                seed=seed + 131 * idx,
-                device=device,
-                kind=p.kind,
-                loading=p.loading,
-                strength=cfg.strength,
+                bias_offset=bias_offset,
             )
         else:
-            sculpted = _sculpt_general(
-                raw_layer,
-                nx=nx,
-                ny=ny,
-                nz=nz_use,
-                ds=ds,
-                depth=p.depth if len(layer_list) > 1 else depth,
-                seed=seed + 131 * idx,
-                device=device,
-                is_ground=p.kind in GROUND_KINDS,
-                kind=p.kind,
-                loading=p.loading,
-                strength=cfg.strength,
-            )
+            # Compute each layer on its native vertical slice count then sample onto the exact world grid
+            # (handles coarser 1.75*ds layers like cirrus/cirrostratus/anvil/haze cleanly without shape mismatch).
+            raw_layer = torch.empty((nz_use, ny, nx), device=device)
+            xg = torch.arange(nx, device=device, dtype=torch.float32) * ds
+            for row in range(0, ny, 96):
+                h = min(96, ny - row)
+                vol = volume(weather, p, (0.0, row * ds, (nx - 1) * ds, (row + h - 1) * ds))
+                if abs(vol.ds - ds) < 1e-6 and vol.beta.shape[1] >= 2 + h and vol.beta.shape[2] >= 2 + nx:
+                    raw_layer[:, row : row + h] = vol.beta[:, 2 : 2 + h, 2 : 2 + nx]
+                else:
+                    yg = (torch.arange(h, device=device, dtype=torch.float32) + row) * ds
+                    yy_s, xx_s = torch.meshgrid(yg, xg, indexing="ij")
+                    vh, vw = vol.beta.shape[-2:]
+                    gx = (xx_s - vol.left) * (2.0 / max(1e-6, vol.ds * (vw - 1))) - 1.0
+                    gy = (yy_s - vol.top) * (2.0 / max(1e-6, vol.ds * (vh - 1))) - 1.0
+                    grid_xy = torch.stack((gx, gy), dim=-1)[None]
+                    raw_layer[:, row : row + h] = F.grid_sample(
+                        vol.beta[None], grid_xy, mode="bilinear", align_corners=True, padding_mode="border"
+                    )[0]
+
+            if p.kind in CONVECTIVE_KINDS:
+                sculpted = _sculpt_convective(
+                    raw_layer,
+                    nx=nx,
+                    ny=ny,
+                    nz=nz_use,
+                    ds=ds,
+                    depth=p.depth if len(layer_list) > 1 else depth,
+                    seed=seed + 131 * idx,
+                    device=device,
+                    roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
+                    spacing=SPACING,
+                    tall_turret=p.kind == "congestus",
+                    loading=p.loading,
+                    strength=cfg.strength,
+                )
+            elif p.kind in STRATOCUMULUS_KINDS:
+                sculpted = _sculpt_stratocumulus(
+                    raw_layer,
+                    nx=nx,
+                    ny=ny,
+                    nz=nz_use,
+                    ds=ds,
+                    depth=p.depth if len(layer_list) > 1 else depth,
+                    seed=seed + 131 * idx,
+                    device=device,
+                    kind=p.kind,
+                    loading=p.loading,
+                    strength=cfg.strength,
+                )
+            else:
+                sculpted = _sculpt_general(
+                    raw_layer,
+                    nx=nx,
+                    ny=ny,
+                    nz=nz_use,
+                    ds=ds,
+                    depth=p.depth if len(layer_list) > 1 else depth,
+                    seed=seed + 131 * idx,
+                    device=device,
+                    is_ground=p.kind in GROUND_KINDS,
+                    kind=p.kind,
+                    loading=p.loading,
+                    strength=cfg.strength,
+                )
 
         if len(layer_list) == 1:
             combined = sculpted
