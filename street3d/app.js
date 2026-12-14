@@ -288,7 +288,7 @@ function basis(){
 function draw(low){
   if(!ready)return;
   const W=canvas.clientWidth,H=canvas.clientHeight;
-  let fac=Math.min(devicePixelRatio,(low?780:2100)/W,(low?540:1400)/H);
+  let fac=Math.min(devicePixelRatio,(low?960:2560)/W,(low?640:1600)/H);
   const w=Math.max(1,Math.round(W*fac)),h=Math.max(1,Math.round(H*fac));
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
   gl.viewport(0,0,w,h);
@@ -304,7 +304,7 @@ function draw(low){
   gl.uniform1f(u.uPadKm,padKm);gl.uniform1f(u.uVertScale,vs);
   gl.uniform1f(u.ortho,camera.top?camera.d*.397:0);
   gl.uniform1f(u.gain,activeGain);gl.uniform1f(u.scale,scale);
-  gl.uniform1f(u.quality,low?2.25:.85);gl.uniform1f(u.slicePos,projectedX());
+  gl.uniform1f(u.quality,low?1.7:.58);gl.uniform1f(u.slicePos,projectedX());
   gl.uniform1i(u.gridOn,$('grid').checked);gl.uniform1i(u.shadow,$('shadow').checked);
   gl.uniform1i(u.heat,$('heat').checked);gl.uniform1i(u.cut,cut);
   gl.uniform1i(u.useGround,hasGround&&$('groundToggle')?.checked);
@@ -490,6 +490,30 @@ function installUI(){
     try{if(!document.fullscreenElement)await document.documentElement.requestFullscreen();
         else await document.exitFullscreen();}
     catch(e){note('当前窗口限制了全屏，请用浏览器打开后按 F11。');}
+  };
+  if($('exportView'))$('exportView').onclick=()=>{
+    if(!ready){note('场景还在载入。');return;}
+    const {f,r,up,eye}=basis();
+    const a=+$('az').value*rad,e=+$('elev').value*rad;
+    const payload={
+      kind:'phycloud-view',
+      cloudType:scene.cloudType||'streets',
+      seed:scene.seed,
+      width:canvas.width,height:canvas.height,
+      eye,forward:f,right:r,up,
+      ortho:camera.top?camera.d*.397:0,
+      fovY:.397,
+      sun:[Math.sin(a)*Math.cos(e),Math.cos(a)*Math.cos(e),Math.sin(e)],
+      elevation:+$('elev').value,azimuth:+$('az').value,
+      gain:+$('gain').value/100,
+      vertScale:vertScale(),
+      lx:scene.lx,ly:scene.ly,base:scene.base,depth:scene.depth
+    };
+    const blob=new Blob([JSON.stringify(payload)],{type:'application/json'});
+    const link=document.createElement('a');link.href=URL.createObjectURL(blob);
+    link.download='PhyCloudView_'+(scene.cloudType||'streets')+'_'+scene.seed+'.json';link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),15000);
+    note('已下载相机 JSON。离线出图：python -m street3d.still --volume streets.npz --view 该文件');
   };
   $('save').onclick=()=>{
     if(!ready||busy||desired){note('正在更新光照，请稍后再导出。');return;}

@@ -104,16 +104,16 @@ void main(){
  float T=1.;
  if(last>entry){
    float lengthRay=last-entry;
-   float baseStep=max(quality*.0055, lengthRay/740.);
+   float baseStep=max(quality*.0055, lengthRay/1000.);
    float pos=entry+baseStep*(.15+.70*seed(gl_FragCoord.xy));
    float cosT=dot(ray,sun);
    // Dual-lobe Henyey-Greenstein phase: forward silver lining + cotton top backscatter
    float phase=clamp(.62*hg(cosT,.70)+.38*hg(cosT,-.22),.52,2.10);
    float invVert=1./max(1.,uVertScale);
    vec3 physSize=vec3(size.xy,max(.05,uHigh.z-uLow.z));
-   vec3 gradStep=vec3(.011,.011,.032);
+   vec3 gradStep=vec3(.007,.007,.020);
    vec3 sunQStep=vec3(sun.x/physSize.x,sun.y/physSize.y,sun.z/physSize.z);
-   for(int i=0;i<780;i++){
+   for(int i=0;i<1200;i++){
      if(pos>=last||T<.004)break;
      vec3 pWorld=origin+pos*ray;
      vec3 q=(pWorld-low)/size;
@@ -122,7 +122,7 @@ void main(){
        pos+=baseStep*2.25;
        continue;
      }
-     float stepLen=baseStep*mix(.72,1.,sat(rawSig*4.5));
+     float stepLen=baseStep*mix(.85,1.,sat(rawSig*4.5));
      float signal=rawSig;
      vec3 qSample=q;
      float edgeTone=1.;
@@ -139,7 +139,7 @@ void main(){
        vec3 w1=vec3(d1.b-.5, d1.a-.5, (d1.b-d1.a)*.7);
        vec3 w2=vec3(d2.a-.5, .5-d2.b, (d2.b+d2.a-1.)*.6);
        vec3 w3=vec3(d3.b-.5, d3.a-.5, (d3.a-d3.b)*.6);
-       vec3 shift=(.005+.025*rimW)*w1+(.0025+.014*rimW)*w2+(.008*rimW)*w3;
+       vec3 shift=(.008+.042*rimW)*w1+(.004+.022*rimW)*w2+(.014*rimW)*w3;
        qSample=q+shift/physSize;
        signal=textureLod(uField,qSample,0.).x;
        vec4 d4=rimW>.06?textureLod(uDetail,wp*8.40,0.):vec4(.5);
@@ -147,7 +147,10 @@ void main(){
        float wisp=.30*d1.g+.30*d2.g+.24*d3.g+.16*d4.g;
        billowVal=billow;
        float filament=smoothstep(.16,.82,.38*billow+.62*wisp);
-       signal*=mix(.93+.16*billow,.05+1.38*pow(filament,1.22),.86*rimW);
+       // ~80 m buds (wp*2.05). Stronger on the flank than in the core, so the
+       // silhouette breaks up without turning the tower interior into foam.
+       float bud=textureLod(uDetail,wp*2.05,0.).r;
+       signal*=mix(.86+.30*bud, .10+1.42*pow(filament,1.12)*(.82+.36*bud), clamp(rimW*1.25,0.,1.));
        // Directional derivative along sun vector for crisp cotton-turret micro-relief
        float bSun=textureLod(uDetail,(wp+sun*.055)*1.62,0.).r-d2.r;
        float bSunFine=textureLod(uDetail,(wp+sun*.024)*3.80,0.).r-d3.r;

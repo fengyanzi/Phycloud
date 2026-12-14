@@ -354,8 +354,11 @@ def _convective_or_stratus_2d(
     edge_band = torch.exp(-0.5 * ((smooth_body - 0.25) / 0.68) ** 2)
     tear_med = noise(2.65, max(10.0, c_scale * 0.25), 1.28, 0.85)
     tear_fine = noise(2.20, max(4.0, c_scale * 0.09), 1.15, 0.0)
-    edge_tear = 0.62 * tear_med + 0.38 * tear_fine
-    base = smooth_body + (0.28 * edge_band + 0.08) * edge_tear
+    # ~80 m buds (about 0.9% of the 576-wide frame). Visible at the default oblique view;
+    # the older tear stopped around a few hundred metres and read as a soft cotton edge.
+    tear_bud = noise(2.05, max(3.0, 0.009 * S), 1.06, 0.35)
+    edge_tear = 0.48 * tear_med + 0.28 * tear_fine + 0.24 * tear_bud
+    base = smooth_body + (0.38 * edge_band + 0.10) * edge_tear
     base = (base - base.mean()) / base.std().clamp_min(1e-6)
 
     # 4. Co-aligned sub-puff relief field `cells` with competing domes & U-notches
@@ -492,7 +495,7 @@ def build_ref_3d_layer(
         contract_amp = 0.68
         curl_amp_m = 105.0
 
-    rel_h = _gaussian_blur_2d(rel_h, max(1.0, 48.0 / ds))
+    rel_h = _gaussian_blur_2d(rel_h, max(1.0, 32.0 / ds))
     q99 = float(rel_h.quantile(0.992).item()) if rel_h.max() > 0 else 1.0
     rel_h = (rel_h / max(0.55, q99)).clamp(0.0, 1.0)
 
@@ -507,9 +510,11 @@ def build_ref_3d_layer(
     h_clamped = h_col.clamp(0.0, 1.0)
 
     # 3D height-varying horizontal curl displacement + wind shear (breaks vertical column stacking!)
-    n3_x = _noise3d_multi(nz, ny, nx, ((3, 12, 12, 0.65), (2, 6, 6, 0.35)), gen3, device)
-    n3_y = _noise3d_multi(nz, ny, nx, ((3, 12, 12, 0.65), (2, 6, 6, 0.35)), gen3, device)
-    lobe_3d = _noise3d_multi(nz, ny, nx, ((3, 10, 10, 0.55), (2, 5, 5, 0.32), (1, 3, 3, 0.13)), gen3, device)
+    n3_x = _noise3d_multi(nz, ny, nx, ((3, 12, 12, 0.55), (2, 6, 6, 0.30), (2, 3, 3, 0.15)), gen3, device)
+    n3_y = _noise3d_multi(nz, ny, nx, ((3, 12, 12, 0.55), (2, 6, 6, 0.30), (2, 3, 3, 0.15)), gen3, device)
+    lobe_3d = _noise3d_multi(
+        nz, ny, nx, ((3, 10, 10, 0.46), (2, 5, 5, 0.28), (2, 3, 3, 0.16), (2, 2, 2, 0.10)), gen3, device
+    )
 
     # Horizontal displacement grows smoothly with height inside the cloud (flat base -> billowing upper lobes)
     disp_w = (0.15 + 0.85 * h_clamped.pow(0.85)) * (curl_amp_m / ds)
@@ -533,15 +538,15 @@ def build_ref_3d_layer(
     # hemispherical cauliflower domes & stepped turrets (ZERO vertical curtains!).
     d_norm = (tau_z / max(0.45 * tau_ref, 0.5)).clamp(0.0, 1.6)
     s_norm = (sup_z / max(0.32 * tau_ref, 0.4)).clamp(0.0, 1.5)
-    interior_score = 0.62 * d_norm + 0.38 * s_norm + 0.16 * torch.tanh(0.8 * cells_z) + 0.16 * lobe_3d
+    interior_score = 0.58 * d_norm + 0.34 * s_norm + 0.16 * torch.tanh(0.8 * cells_z) + 0.24 * lobe_3d
     cut_z = contract_amp * (h_clamped.pow(1.45))
-    dome_mask = _smoothstep((interior_score - cut_z) / 0.34)
+    dome_mask = _smoothstep((interior_score - cut_z) / 0.24)
 
     # Vertical envelope: crisp flat-ish LCL base + rounded dome cap + plump cauliflower belly
     base_g = torch.sigmoid(h_col * 11.0)
-    top_g = torch.sigmoid((1.0 - h_col + 0.10 * lobe_3d) * 8.0)
+    top_g = torch.sigmoid((1.0 - h_col + 0.16 * lobe_3d) * 8.0)
     belly = 0.48 + 0.52 * torch.sin(math.pi * h_clamped).clamp_min(0.0).pow(0.55)
-    vol_mod = torch.exp((0.18 * lobe_3d).clamp(-0.42, 0.42))
+    vol_mod = torch.exp((0.28 * lobe_3d).clamp(-0.55, 0.55))
 
     # Raw 3D volumetric density (naturally rounded on all 3 axes!)
     rho_3d = (tau_z * dome_mask * base_g * top_g * belly * vol_mod).clamp_min(0.0)
@@ -553,6 +558,14 @@ def build_ref_3d_layer(
     soft_floor = max(0.18, 0.06 * tau_ref)
     col_gain = (tau_2d / (col_int + soft_floor)).clamp(0.0, 3.2)
     beta = rho_3d * col_gain[None]
+
+    # 32–64 m buds after column calibration, so the gain cannot refill scalloped
+    # flanks into vertical streaks. A later global mean match keeps the optical depth.
+    bud = _noise3d_multi(nz, ny, nx, ((2, 4, 4, 0.62), (2, 2, 2, 0.38)), gen3, device)
+    shell = (4.0 * dome_mask * (1.0 - dome_mask)).clamp(0.0, 1.0)
+    bud_amp = 0.32 if is_flat_sheet else (0.56 if is_stratus else 0.74)
+    core_amp = 0.10 if is_flat_sheet else 0.16
+    beta = beta * (1.0 + bud_amp * shell * bud + core_amp * dome_mask * bud).clamp(0.12, 1.85)
 
     # Global energy match so mean_tau matches target tau_2d accurately
     cur_mean = float((beta.sum(dim=0) * dz).mean().item())

@@ -58,12 +58,13 @@ aside{max-height:calc(100% - 38px);overflow:auto;scrollbar-width:thin}
 <button id="reset" title="重置场景 (R)" aria-label="重置场景"><svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg></button>
 <button id="viewToggle" aria-pressed="true" title="隐藏 / 显示面板 (H)" aria-label="面板显示"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button>
 <button id="full" title="全屏 (F)" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5M3 15v5h6m6 0h6v-5"/></svg></button>
-<button id="save" class="save" title="导出当前视角 PNG"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>保存视图</span></button>
+<button id="exportView" title="下载相机 JSON，供离线高保真出图">出图</button>
+<button id="save" class="save" title="保存当前预览 PNG"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>保存视图</span></button>
 </div>
 </header>
 <main>
 <canvas id="sky" aria-label="三维云雾体渲染，拖动旋转，滚轮缩放"></canvas>
-<div class="tag"><span class="dot"></span><span>三维消光场</span><span class="sep mobileHide"></span><span class="mono mobileHide" id="gridTag">768 × 576 × 40</span><span class="extra" id="dxTag">·　16 m 网格</span></div>
+<div class="tag"><span class="dot"></span><span>三维消光场</span><span class="sep mobileHide"></span><span class="mono mobileHide" id="gridTag">768 × 576 × 64</span><span class="extra" id="dxTag">·　16 m 网格</span></div>
 <aside id="panel" class="glass">
 <div class="hflex"><h2>场景控制</h2><button id="fold" aria-label="展开或收起面板">−</button></div>
 <div id="params">

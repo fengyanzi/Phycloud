@@ -29,7 +29,7 @@ from cloudsim_v5.weather import Weather, volume
 from .ref_morph import REF_MORPH_KINDS, build_ref_3d_layer
 
 ROOT = Path(__file__).resolve().parent
-NX, NY, NZ = 768, 576, 40
+NX, NY, NZ = 768, 576, 64
 DS, BASE, DEPTH = 16.0, 480.0, 640.0
 LX, LY, DZ = NX * DS, NY * DS, DEPTH / NZ
 SPACING = 2304.0
@@ -256,7 +256,7 @@ def _domain_for_layers(layer_list, nz_default=40):
     depth = max(80.0, high - low)
     if len(layer_list) == 1 and layer_list[0].kind in GROUND_FOG_KINDS:
         depth = max(depth, 180.0)
-        return 0.0, depth, min(nz_default, 32)
+        return 0.0, depth, min(nz_default, 48)
     nz_use = max(nz_default, 48) if (len(layer_list) > 1 and depth > 1000.0) else nz_default
     return float(low), float(depth), nz_use
 
