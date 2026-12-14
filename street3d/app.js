@@ -18,18 +18,90 @@ function failure(e){
   $('loading').hidden=false;$('progress').textContent=e.message||e;
   console.error(e);
 }
+function buildDetail3D(seed,size=48){
+  // Tileable 3D Perlin-Worley billow + smooth coherent fBm + curl-offset RGBA8 texture.
+  let s=seed>>>0;
+  const rand=()=>{s=(Math.imul(1664525,s)+1013904223)>>>0;return s/4294967296;};
+  function makeLattice(n){
+    const g=new Float32Array(n*n*n);
+    for(let i=0;i<g.length;i++)g[i]=rand();
+    return g;
+  }
+  function sampleLattice(g,n,x,y,z){
+    const fx=x*n,fy=y*n,fz=z*n;
+    const x0=Math.floor(fx)%n,y0=Math.floor(fy)%n,z0=Math.floor(fz)%n;
+    const x1=(x0+1)%n,y1=(y0+1)%n,z1=(z0+1)%n;
+    let tx=fx-Math.floor(fx),ty=fy-Math.floor(fy),tz=fz-Math.floor(fz);
+    tx=tx*tx*(3-2*tx);ty=ty*ty*(3-2*ty);tz=tz*tz*(3-2*tz);
+    const n2=n*n;
+    const c000=g[z0*n2+y0*n+x0],c100=g[z0*n2+y0*n+x1],c010=g[z0*n2+y1*n+x0],c110=g[z0*n2+y1*n+x1];
+    const c001=g[z1*n2+y0*n+x0],c101=g[z1*n2+y0*n+x1],c011=g[z1*n2+y1*n+x0],c111=g[z1*n2+y1*n+x1];
+    const c00=c000+(c100-c000)*tx,c10=c010+(c110-c010)*tx;
+    const c01=c001+(c101-c001)*tx,c11=c011+(c111-c011)*tx;
+    const c0=c00+(c10-c00)*ty,c1=c01+(c11-c01)*ty;
+    return c0+(c1-c0)*tz;
+  }
+  function makeWorleyPts(n){
+    const pts=new Float32Array(n*n*n*3);
+    for(let i=0;i<pts.length;i++)pts[i]=rand();
+    return pts;
+  }
+  function worley(pts,n,x,y,z){
+    const fx=x*n,fy=y*n,fz=z*n;
+    const ix=Math.floor(fx),iy=Math.floor(fy),iz=Math.floor(fz);
+    let minD=10;
+    const n2=n*n;
+    for(let dz=-1;dz<=1;dz++){
+      const cz=(iz+dz+n)%n;
+      for(let dy=-1;dy<=1;dy++){
+        const cy=(iy+dy+n)%n;
+        for(let dx=-1;dx<=1;dx++){
+          const cx=(ix+dx+n)%n;
+          const idx=(cz*n2+cy*n+cx)*3;
+          const px=ix+dx+pts[idx]-fx,py=iy+dy+pts[idx+1]-fy,pz=iz+dz+pts[idx+2]-fz;
+          const d=px*px+py*py+pz*pz;
+          if(d<minD)minD=d;
+        }
+      }
+    }
+    return clamp(1-Math.sqrt(minD)*1.05,0,1);
+  }
+  const wPts1=makeWorleyPts(4),wPts2=makeWorleyPts(8);
+  const gA=makeLattice(6),gB=makeLattice(12),gC=makeLattice(8),gD=makeLattice(8);
+  const out=new Uint8Array(size*size*size*4);
+  let p=0;
+  for(let z=0;z<size;z++){
+    const fz=z/size;
+    for(let y=0;y<size;y++){
+      const fy=y/size;
+      for(let x=0;x<size;x++){
+        const fx=x/size;
+        const w1=worley(wPts1,4,fx,fy,fz),w2=worley(wPts2,8,fx,fy,fz);
+        const billow=clamp(.68*w1+.32*w2,0,1);
+        const fbm=clamp(.64*sampleLattice(gA,6,fx,fy,fz)+.36*sampleLattice(gB,12,fx,fy,fz),0,1);
+        const cx=sampleLattice(gC,8,fx,fy,fz);
+        const cy=sampleLattice(gD,8,fx,fy,fz);
+        out[p++]=Math.round(billow*255);
+        out[p++]=Math.round(fbm*255);
+        out[p++]=Math.round(cx*255);
+        out[p++]=Math.round(cy*255);
+      }
+    }
+  }
+  return {size,data:out};
+}
 function makeTexture(index,is3D,internal,format,data,repeat=false,w2=0,h2=0){
   const target=is3D?gl.TEXTURE_3D:gl.TEXTURE_2D;
   const tex=gl.createTexture();
   gl.activeTexture(gl.TEXTURE0+index); gl.bindTexture(target,tex);
-  gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,repeat?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR);
+  gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,repeat&&!is3D?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR);
   gl.texParameteri(target,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R]){
     gl.texParameteri(target,axis,repeat?gl.REPEAT:gl.CLAMP_TO_EDGE);
   }
   if(is3D)gl.texImage3D(target,0,internal,nx,ny,nz,0,format,gl.UNSIGNED_BYTE,data);
   else gl.texImage2D(target,0,internal,w2||(repeat?256:nx+2*padCells),h2||(repeat?256:ny+2*padCells),0,format,gl.UNSIGNED_BYTE,data);
-  if(repeat)gl.generateMipmap(target);
+  if(repeat&&!is3D)gl.generateMipmap(target);
   return tex;
 }
 function setup(){
@@ -62,9 +134,11 @@ function setup(){
   gl.bindTexture(gl.TEXTURE_3D,gl.createTexture());
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-  const detailData=new Uint8Array(64*64*64*2);
-  for(let i=0;i<detailData.length;i++){s=(Math.imul(1664525,s)+1013904223)>>>0;detailData[i]=s>>>24;}
-  gl.texImage3D(gl.TEXTURE_3D,0,gl.RG8,64,64,64,0,gl.RG,gl.UNSIGNED_BYTE,detailData);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_T,gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_R,gl.REPEAT);
+  const det=buildDetail3D(scene.seed+7919,48);
+  gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,det.size,det.size,det.size,0,gl.RGBA,gl.UNSIGNED_BYTE,det.data);
   groundTex=makeTexture(5,false,gl.RGBA8,gl.RGBA,new Uint8Array([12,48,74,255]),false,1,1);
   const groundData=$('groundData')?.textContent?.trim();
   if(groundData){
@@ -94,6 +168,8 @@ function lightWorker(){
     const lut=new Float32Array(256);
     for(let i=0;i<256;i++)lut[i]=scale*(i/255)**2*gain*dz;
     const inv=1/sun[2];
+    const multiSun=t=>.56*Math.exp(-.85*t)+.32*Math.exp(-.22*t)+.12*Math.exp(-.055*t);
+    const multiSky=t=>.55*Math.exp(-.32*t)+.45*Math.exp(-.09*t);
     for(let z=nz-1;z>=0;--z){
       const ox=pad-(z+.5)*a,oy=pad-(z+.5)*b;
       const X=Math.floor(ox),Y=Math.floor(oy),fxg=ox-X,fyg=oy-Y;
@@ -113,11 +189,11 @@ function lightWorker(){
               ground[jg]+=slant*(1-fxg)*(1-fyg);ground[jg+1]+=slant*fxg*(1-fyg);
               ground[jg+mw]+=slant*(1-fxg)*fyg;ground[jg+mw+1]+=slant*fxg*fyg;
             }
-            lit[2*i]=Math.round(255*Math.exp(-.48*(tau+.5*d*inv)));
-            lit[2*i+1]=Math.round(255*Math.exp(-.26*(vertical[k]+.5*d)));
+            lit[2*i]=Math.round(255*multiSun(tau+.5*slant));
+            lit[2*i+1]=Math.round(255*multiSky(vertical[k]+.5*d));
           }else{
-            lit[2*i]=tau>0?Math.round(255*Math.exp(-.48*tau)):255;
-            lit[2*i+1]=vertical[k]>0?Math.round(255*Math.exp(-.26*vertical[k])):255;
+            lit[2*i]=tau>0?Math.round(255*multiSun(tau)):255;
+            lit[2*i+1]=vertical[k]>0?Math.round(255*multiSky(vertical[k])):255;
           }
           next[k]=tau+d*inv;
           vertical[k]+=d;
@@ -125,7 +201,32 @@ function lightWorker(){
       }
       [prev,next]=[next,prev];
     }
-    for(let i=0;i<mask.length;i++)mask[i]=Math.round(255*Math.exp(-ground[i]));
+    // Soft diffuse sky penumbra on ground shadow (matches atmospheric scattering).
+    const direct=new Float32Array(mw*mh);
+    const tmp=new Float32Array(mw*mh);
+    for(let i=0;i<direct.length;i++)direct[i]=Math.exp(-ground[i]);
+    const r=2,win=2*r+1;
+    for(let y=0;y<mh;y++){
+      const row=y*mw;
+      let acc=direct[row]*(r+1);
+      for(let x=1;x<=r;x++)acc+=direct[row+Math.min(mw-1,x)];
+      for(let x=0;x<mw;x++){
+        tmp[row+x]=acc/win;
+        const xAdd=Math.min(mw-1,x+r+1),xSub=Math.max(0,x-r);
+        acc+=direct[row+xAdd]-direct[row+xSub];
+      }
+    }
+    for(let x=0;x<mw;x++){
+      let acc=tmp[x]*(r+1);
+      for(let y=1;y<=r;y++)acc+=tmp[Math.min(mh-1,y)*mw+x];
+      for(let y=0;y<mh;y++){
+        const idx=y*mw+x;
+        const soft=acc/win;
+        mask[idx]=Math.round(255*(.72*direct[idx]+.28*soft));
+        const yAdd=Math.min(mh-1,y+r+1),ySub=Math.max(0,y-r);
+        acc+=tmp[yAdd*mw+x]-tmp[ySub*mw+x];
+      }
+    }
     self.postMessage({lit,mask,sun,gain},[lit.buffer,mask.buffer]);
   };
 }

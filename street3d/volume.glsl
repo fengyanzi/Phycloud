@@ -18,6 +18,10 @@ uniform bool shadow,gridOn,heat,cut,useGround,isFog;
 out vec4 color;
 float sat(float x){return clamp(x,0.,1.);}
 float seed(vec2 p){return fract(52.982*fract(dot(p,vec2(.06711056,.00583715))));}
+float hg(float cosT,float g){
+ float g2=g*g;
+ return (1.-g2)/pow(max(.001,1.+g2-2.*g*cosT),1.5);
+}
 vec3 palette(float beta){
  float s=sqrt(sat(beta/.088));
  return mix(mix(vec3(.016,.08,.20),vec3(.015,.79,.73),smoothstep(.0,.53,s)),
@@ -39,7 +43,7 @@ vec3 sea(vec3 p,vec3 ray,float dist,vec3 low,vec3 high,vec3 size){
    vec2 guv=(p.xy-low.xy)/size.xy;
    if(all(greaterThanEqual(guv,vec2(0)))&&all(lessThanEqual(guv,vec2(1)))){
      vec3 gcol=pow(texture(uGround,vec2(guv.x,1.-guv.y)).rgb,vec3(2.2));
-     vec3 litG=gcol*(.24+.76*direct)*(.72+.36*sun.z);
+     vec3 litG=gcol*(.17+.83*direct)*(.76+.34*sun.z);
      if(gridOn){
        vec2 d=abs(fract(p.xy+.5)-.5);
        float blur=clamp(dist/res.y*.8,.0008,.065);
@@ -60,8 +64,8 @@ vec3 sea(vec3 p,vec3 ray,float dist,vec3 low,vec3 high,vec3 size){
  float spec=pow(max(0.,dot(reflected,sun)),105.);
  vec3 base=mix(vec3(.007,.039,.069),vec3(.012,.114,.151),mottled);
  float textureFactor=1.+.14*swell.y+.11*ripple.y;
- vec3 ocean=base*textureFactor*(.23+.77*direct)*(.63+.58*sun.z);
- ocean=mix(ocean,sky(reflected)*(.38+.62*direct),.035+.81*grazing);
+ vec3 ocean=base*textureFactor*(.18+.82*direct)*(.65+.56*sun.z);
+ ocean=mix(ocean,sky(reflected)*(.42+.58*direct),.035+.81*grazing);
  ocean+=spec*vec3(1.,.85,.64)*direct*(.34+.75*grazing);
  if(gridOn&&all(lessThan(abs(p.xy),high.xy))){
    vec2 d=abs(fract(p.xy+.5)-.5);
@@ -98,25 +102,34 @@ void main(){
    float lengthRay=last-entry;
    float stepLen=max(quality*.007, lengthRay/594.);
    float pos=entry+stepLen*(.15+.70*seed(gl_FragCoord.xy));
-   float phase=pow(sat(dot(ray,sun)),7.);
+   float cosT=dot(ray,sun);
+   // Dual-lobe Henyey-Greenstein phase: forward silver lining + sunlit top backscatter
+   float phase=clamp(.64*hg(cosT,.70)+.36*hg(cosT,-.24),.48,2.20);
    float invVert=1./max(1.,uVertScale);
+   vec3 physSize=vec3(size.xy,max(.05,uHigh.z-uLow.z));
+   vec3 gradStep=vec3(.012,.012,.038);
    for(int i=0;i<600;i++){
      if(pos>=last||T<.005)break;
      vec3 pWorld=origin+pos*ray;
      vec3 q=(pWorld-low)/size;
      float signal=textureLod(uField,q,0.).x;
      float edgeTone=1.;
-     if(detail && !isFog && signal>.002){
-       vec3 wp=vec3(q.xy*size.xy, q.z*(uHigh.z-uLow.z));
-       vec2 a=textureLod(uDetail,wp*.62,0.).rg-.5;
-       vec2 b=textureLod(uDetail,wp.yzx*1.42,0.).rg-.5;
-       vec2 c=textureLod(uDetail,wp.zxy*3.12,0.).rg-.5;
-       vec3 shift=.022*vec3(a.x,a.y,a.x-a.y)+.012*vec3(b.xy,b.x+b.y)+.006*vec3(c.xy,c.y-c.x);
-       q+=shift/vec3(size.xy,max(.05,uHigh.z-uLow.z));
+     if(detail && !isFog && signal>.0015){
+       // Narrow-rim 3-octave fractal Perlin-Worley carving + cauliflower lobe relief:
+       // preserves bright opaque cores while carving crisp, tattered semi-transparent rims.
+       float rimW=exp(-signal*2.85);
+       vec3 wp=q*physSize;
+       vec4 d1=textureLod(uDetail,wp*.46,0.);
+       vec4 d2=textureLod(uDetail,wp*1.18,0.);
+       vec4 d3=textureLod(uDetail,wp*2.65,0.);
+       vec3 shift=(.008+.026*rimW)*(d1.gba-.5)+(.004+.014*rimW)*(d2.gba-.5)+(.007*rimW)*(d3.gba-.5);
+       q+=shift/physSize;
        signal=textureLod(uField,q,0.).x;
-       float fold=a.x+.66*b.y+.41*c.x;
-       signal=max(0.,signal*(1.+.38*fold)-.024*max(.0,.52-fold));
-       edgeTone=clamp(.99+.20*fold+.06*c.y,.76,1.15);
+       float billow=.56*d1.r+.30*d2.r+.14*d3.r;
+       float wisp=.46*d1.g+.34*d2.g+.20*d3.g;
+       float tatter=smoothstep(.18,.84,.52*billow+.48*wisp);
+       signal*=mix(.92+.18*billow,1.34*tatter,.76*rimW);
+       edgeTone=mix(.92+.16*billow,.86+.26*billow,rimW);
      }
      float beta=scale*signal*signal*gain;
      if(beta>0.000005){
@@ -125,11 +138,25 @@ void main(){
        // Keep optical depth physically invariant under vertical exaggeration.
        float physStep=stepLen*length(vec3(ray.xy,ray.z*invVert));
        float trans=exp(-beta*physStep*1000.);
-       vec3 bounce=mix(vec3(.128,.165,.227),vec3(.282,.358,.466),skyVis);
-       vec3 sunlight=mix(vec3(1.12,.72,.43),vec3(1.,.971,.914),smoothstep(.15,.72,sun.z));
-       float surround=mix(.71,1.07,smoothstep(0.,.94,q.z));
-       vec3 source=(bounce*surround + sunlight*(.67+.25*sun.z+.43*phase)*light.r*edgeTone)*uTint;
-       source=mix(source,vec3(.583,.752,.91),1.-exp(-pos*.012));
+       // Volumetric macro-slope relief inside optically solid cloud cores
+       float slopeMod=1.;
+       if(!isFog && !heat && beta>.0025){
+         float solidW=1.-exp(-beta*52.);
+         float gx=textureLod(uField,q+vec3(gradStep.x,0.,0.),0.).x-signal;
+         float gy=textureLod(uField,q+vec3(0.,gradStep.y,0.),0.).x-signal;
+         float gz=textureLod(uField,q+vec3(0.,0.,gradStep.z),0.).x-signal;
+         vec3 nOut=normalize(vec3(-gx,-gy,-gz)+vec3(0.,0.,.0001));
+         float ndotl=dot(nOut,sun);
+         slopeMod=mix(1.,mix(.78,1.18,smoothstep(-.55,.70,ndotl)),.82*solidW);
+       }
+       // Beer-Powder self-contrast on sunlit billows (keeps translucent edges airy)
+       float powder=isFog?1.:(1.-.24*exp(-beta*68.));
+       vec3 bounce=mix(vec3(.145,.195,.295),vec3(.31,.40,.53),skyVis);
+       vec3 sunlight=mix(vec3(1.12,.74,.46),vec3(1.03,.985,.925),smoothstep(.14,.70,sun.z));
+       float surround=mix(.76,1.06,smoothstep(0.,.94,q.z));
+       float directGain=(.68+.24*sun.z)*mix(1.,phase,.30)*powder*slopeMod*edgeTone;
+       vec3 source=(bounce*surround + sunlight*directGain*light.r)*uTint;
+       source=mix(source,vec3(.583,.752,.91),1.-exp(-pos*.011));
        if(heat)source=palette(beta);
        L+=T*(1.-trans)*source;
        T*=trans;
@@ -150,7 +177,7 @@ void main(){
    }
  }
  outRGB=max(vec3(0),outRGB);
- vec3 k=max(vec3(0.),outRGB-.78);
- outRGB=min(outRGB,vec3(.78))+.218*(1.-exp(-k/.218));
+ vec3 k=max(vec3(0.),outRGB-.84);
+ outRGB=min(outRGB,vec3(.84))+.158*(1.-exp(-k/.158));
  color=vec4(pow(outRGB,vec3(1./2.2)),1.);
 }

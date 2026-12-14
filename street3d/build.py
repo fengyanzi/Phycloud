@@ -32,7 +32,13 @@ NX, NY, NZ = 768, 576, 40
 DS, BASE, DEPTH = 16.0, 480.0, 640.0
 LX, LY, DZ = NX * DS, NY * DS, DEPTH / NZ
 SPACING = 2304.0
-SCALE = 0.18
+SCALE = 0.22
+
+FRACTUS_KINDS = (
+    STRATOCUMULUS_KINDS
+    | WAVE_KINDS
+    | frozenset(("cumulus", "streets", "cellular", "open_cell", "congestus", "altocumulus", "floccus"))
+) - frozenset(("stratocumulus_lenticularis", "lee_waves"))
 
 
 class RollWeather(Weather):
@@ -40,7 +46,7 @@ class RollWeather(Weather):
 
     roll_amp controls cross-wind roll updraft modulation (0 disables rolls cleanly);
     roll_bias shifts mean moisture independently;
-    intermittency breaks continuous streets into natural along-wind cloud trains.
+    intermittency breaks continuous streets into natural along-wind cloud clusters.
     """
 
     def __init__(
@@ -50,7 +56,7 @@ class RollWeather(Weather):
         *,
         roll_amp=1.0,
         roll_bias=0.0,
-        intermittency=0.68,
+        intermittency=0.72,
         spacing=SPACING,
     ):
         super().__init__(scene, device)
@@ -66,20 +72,19 @@ class RollWeather(Weather):
         n = self.noise
         a = self.angle + p.turn
         c, s = math.cos(a), math.sin(a)
-        u = c * x + s * y
         v = c * y - s * x
         # Meandering rolls with slow wavelength drift (avoids rigid parallel stripes).
-        shift = 215.0 * n(x, y, 1850, 94, 2.3) + 82.0 * n(x, y, 620, 95, 2.7) + 28.0 * dy
+        shift = 240.0 * n(x, y, 1850, 94, 2.3) + 92.0 * n(x, y, 620, 95, 2.7) + 34.0 * dy
         phase = 2.0 * math.pi * (v + shift) / self.spacing
         up = torch.exp(-1.72 * (1.0 + torch.cos(phase)))
-        # Along-wind intermittent convective packets break endless continuous streets.
-        train = 0.62 * n(x, y, 1180, 96, 1.35) + 0.45 * n(x, y, 520, 98, 1.2)
-        gap_mod = 1.0 - self.intermittency * torch.sigmoid(-1.55 * (train + 0.18))
-        small = n(x, y, 195, 97, 1.12, 0.44)
+        # Asymmetric mesoscale clustering + along-wind intermittent convective packets.
+        meso = 0.65 * n(x, y, 2200, 99, 1.3) + 0.55 * n(x, y, 1050, 96, 1.35) + 0.42 * n(x, y, 460, 98, 1.2)
+        gap_mod = 1.0 - self.intermittency * torch.sigmoid(-1.75 * (meso + 0.14))
+        small = n(x, y, 175, 97, 1.15, 0.44)
         # Zero-mean centered roll forcing so roll_amp and roll_bias stay decoupled.
         roll_signal = (up * gap_mod - 0.34) * self.roll_amp
-        moist = 0.56 * moist + 1.32 * roll_signal + 0.24 * train + 0.17 * small + self.roll_bias
-        lift = 0.52 * lift + 1.38 * roll_signal + 0.34 * train + 0.38 * small
+        moist = 0.54 * moist + 1.36 * roll_signal + 0.30 * meso + 0.22 * small + self.roll_bias
+        lift = 0.50 * lift + 1.42 * roll_signal + 0.38 * meso + 0.44 * small
         return moist, lift, rough, dx, dy
 
 
@@ -98,6 +103,106 @@ def eddies(x, y, z, wavelength, seed, device, lx, ly, depth):
         dim=-1,
     )
     return F.grid_sample(values[None, None], coords[None], align_corners=True, padding_mode="border")[0, 0] * 1.7
+
+
+def _fractal_3d(x, y, z, wavelengths, weights, seed, device, lx, ly, depth, ds):
+    """Multi-octave 3D fractal turbulence down to voxel Nyquist scale."""
+    acc = None
+    w_sum = 0.0
+    for idx, (wl, wt) in enumerate(zip(wavelengths, weights)):
+        wl_eff = max(ds * 1.15, float(wl))
+        term = eddies(x, y, z, wl_eff, seed + idx * 17, device, lx, ly, depth) * wt
+        acc = term if acc is None else (acc + term)
+        w_sum += wt * wt
+    return acc / max(1e-6, math.sqrt(w_sum))
+
+
+def _blur2d(field, sigma_vox):
+    """Separable 2D Gaussian blur for smooth core/edge masks and humid halos."""
+    if sigma_vox < 0.35:
+        return field
+    r = max(1, int(math.ceil(2.5 * sigma_vox)))
+    t = torch.arange(-r, r + 1, device=field.device, dtype=field.dtype)
+    k = torch.exp(-0.5 * (t / sigma_vox).square())
+    k = k / k.sum()
+    tmp = field[None, None]
+    tmp = F.conv2d(F.pad(tmp, (r, r, 0, 0), mode="replicate"), k.view(1, 1, 1, -1))
+    tmp = F.conv2d(F.pad(tmp, (0, 0, r, r), mode="replicate"), k.view(1, 1, -1, 1))
+    return tmp[0, 0]
+
+
+def _organic_taper(x, y, lx, ly, ds, seed, device, *, span=280.0, margin=18.0, jitter=115.0):
+    """Noise-warped domain boundary taper so clouds never form a hard rectangular box."""
+    edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
+    z0 = torch.zeros((1, 1, 1), device=device, dtype=x.dtype)
+    warp = (
+        0.65 * eddies(x, y, z0, 920.0, seed + 701, device, lx, ly, 200.0)[0]
+        + 0.35 * eddies(x, y, z0, 340.0, seed + 702, device, lx, ly, 200.0)[0]
+    )
+    inner_edge = (edge + jitter * torch.tanh(0.75 * warp) - margin) / span
+    hard_guard = (edge / max(ds * 1.5, 22.0)).clamp(0.0, 1.0)
+    fade = inner_edge.clamp(0.0, 1.0) * hard_guard
+    return fade.square() * (3.0 - 2.0 * fade)
+
+
+def _add_3d_fractus(
+    field,
+    tau_raw,
+    core_mask,
+    *,
+    nx,
+    ny,
+    nz,
+    ds,
+    depth,
+    seed,
+    device,
+    loading=1.0,
+    strength=1.0,
+):
+    """Add crisp, hierarchical 3D semi-transparent fractus cloudlets in humid halos.
+
+    Produces scattered multi-scale satellite fragments & wispy trails around main
+    cloud complexes (rather than uniform foggy haze), staying zero inside thick cores.
+    """
+    if loading * strength <= 0.0:
+        return field
+    lx, ly, dz = nx * ds, ny * ds, depth / nz
+    halo_sigma = max(1.4, min(7.5, 68.0 / ds))
+    halo_val = _blur2d(tau_raw.clamp_max(12.0), halo_sigma).clamp_min(0.0)
+    humid_env = (1.0 - torch.exp(-halo_val / 1.35)) * (1.0 - core_mask).pow(1.85)
+
+    z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
+    x = torch.arange(nx, device=device)[None, None, :] * ds
+    f_z = z / depth
+    # Lower-mid cloud belt vertical envelope (f ~ 0.14..0.54)
+    z_env = torch.exp(-((f_z - 0.28) / 0.145).square())
+    z_env = z_env / (z_env.sum() * dz).clamp_min(1e-6)
+
+    for row in range(0, ny, 72):
+        y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
+        h_slice = humid_env[row : row + y.shape[1]][None]
+        if float(h_slice.max()) < 1e-4:
+            continue
+        taper = _organic_taper(x, y, lx, ly, ds, seed + 17, device, span=260.0, margin=24.0, jitter=95.0)
+        z0 = torch.zeros((1, 1, 1), device=device, dtype=x.dtype)
+        patch_gate = torch.sigmoid(
+            2.1 * eddies(x, y, z0, 340.0, seed + 811, device, lx, ly, depth) - 0.18
+        )
+        # Multi-scale crisp fractal shreds down to voxel scale
+        shred_sig = _fractal_3d(
+            x, y, z, (110.0, 50.0, 24.0, 14.0), (0.48, 0.36, 0.26, 0.16), seed + 812, device, lx, ly, depth, ds
+        )
+        # Higher threshold + crisp onset creates distinct semi-transparent fragments
+        fractus_3d = (
+            patch_gate
+            * h_slice
+            * taper
+            * (0.36 * F.softplus((shred_sig - 0.72) / 0.20) - 0.012).clamp_min(0.0)
+        )
+        fractus_beta = 1.65 * loading * strength * fractus_3d * z_env
+        field[:, row : row + y.shape[1]] += fractus_beta
+    return field
 
 
 def _domain_for_layers(layer_list, nz_default=40):
@@ -127,58 +232,72 @@ def _sculpt_convective(
     roll_shift_amp=0.0,
     spacing=SPACING,
     tall_turret=False,
+    loading=1.0,
+    strength=1.0,
 ):
-    """Sculpt realistic 3D convective cloud morphology directly into float32 beta."""
+    """Sculpt fractal-realistic 3D convective cloud morphology directly into float32 beta.
+
+    Restores multi-scale fractal cauliflower silhouettes lost to advection diffusion:
+    - Optically dense, bright cauliflower-lobed cores with 3D turret relief;
+    - Narrow (~15-25% width), intricately tattered semi-transparent outer margins;
+    - Hierarchical scattered 3D fractus cloudlets in humid wakes and gaps.
+    """
     lx, ly, dz = nx * ds, ny * ds, depth / nz
     field = torch.empty_like(raw)
     tau2d = raw.sum(0) * dz
-    k_core = max(3, int(round(160.0 / ds)) | 1)
-    k_broad = max(5, int(round(480.0 / ds)) | 1)
+    tau_smooth = _blur2d(tau2d, max(1.0, min(3.8, 34.0 / ds)))
+    core_mask = (1.0 - torch.exp(-tau_smooth / 4.2)).clamp(0.0, 1.0)
+    edge_mask = 1.0 - core_mask
+
+    k_core = max(3, int(round(150.0 / ds)) | 1)
+    k_broad = max(5, int(round(440.0 / ds)) | 1)
     sup_core = F.avg_pool2d(tau2d[None, None], k_core, 1, k_core // 2)[0, 0]
     sup_broad = F.avg_pool2d(tau2d[None, None], k_broad, 1, k_broad // 2)[0, 0]
-    cluster_factor = 1.0 - torch.exp(-sup_broad / (2.8 if tall_turret else 3.4))
-    core_factor = 1.0 - torch.exp(-sup_core / (1.8 if tall_turret else 2.2))
-    base_reach = 0.20 if tall_turret else 0.16
-    reach = (base_reach + 0.55 * cluster_factor + 0.25 * core_factor * cluster_factor).clamp(
+    cluster_factor = 1.0 - torch.exp(-sup_broad / (2.4 if tall_turret else 3.0))
+    core_factor = 1.0 - torch.exp(-sup_core / (1.6 if tall_turret else 2.0))
+    base_reach = 0.30 if tall_turret else 0.24
+    reach = (base_reach + 0.44 * cluster_factor + 0.26 * core_factor * cluster_factor).clamp(
         base_reach, 0.99 if tall_turret else 0.98
     )
-    core_ratio = (sup_core / (sup_broad + 0.35)).clamp(0.0, 1.5)
 
     z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
     x = torch.arange(nx, device=device)[None, None, :] * ds
     f = z / depth
     z_lcl_base = 0.075 * depth
+    beta_core = max(1e-4, 0.018 * loading * strength)
+
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
-        r_slice = reach[row : row + y.shape[1]]
-        cr_slice = core_ratio[row : row + y.shape[1]]
+        r_slice = reach[row : row + y.shape[1]][None]
+        cm_slice = core_mask[row : row + y.shape[1]][None]
+        em_slice = edge_mask[row : row + y.shape[1]][None]
 
-        def noise(length, i):
-            return eddies(x, y, z, length, seed + 500 + i, device, lx, ly, depth)
+        # Multi-scale 3D fractal displacement (breaks smooth blurred advection blobs into intricate silhouettes)
+        wx_macro = _fractal_3d(x, y, z, (180.0, 88.0), (0.72, 0.36), seed + 501, device, lx, ly, depth, ds)
+        wy_macro = _fractal_3d(x, y, z, (170.0, 82.0), (0.72, 0.36), seed + 531, device, lx, ly, depth, ds)
+        wx_fine = _fractal_3d(x, y, z, (44.0, 22.0, 13.0), (0.58, 0.36, 0.20), seed + 561, device, lx, ly, depth, ds)
+        wy_fine = _fractal_3d(x, y, z, (42.0, 21.0, 13.0), (0.58, 0.36, 0.20), seed + 591, device, lx, ly, depth, ds)
 
-        q = noise(146.0, 0)
-        r = noise(74.0, 1)
-        fine = noise(31.0, 2)
-        lcl_wave = eddies(x, y, z[:1], 950.0, seed + 590, device, lx, ly, depth)[0]
-        z_lcl = z_lcl_base + 14.0 * torch.tanh(lcl_wave * 0.7)
+        lcl_wave = eddies(x, y, z[:1], 950.0, seed + 620, device, lx, ly, depth)[0]
+        z_lcl = z_lcl_base + 12.0 * torch.tanh(lcl_wave * 0.65)
 
-        xx = x - 96.0 * f + (8.0 + 38.0 * f) * q + 22.0 * r + 10.0 * fine
+        macro_w = 0.42 + 0.58 * em_slice
+        fine_w = 0.28 + 0.88 * em_slice
         roll_disp = (
             roll_shift_amp * torch.sin(2.0 * math.pi * y / spacing) * torch.sin(math.pi * f)
             if roll_shift_amp != 0.0
             else 0.0
         )
-        yy = y + roll_disp + (12.0 + 34.0 * f) * noise(120.0, 3) + 18.0 * noise(62.0, 4) + 9.0 * noise(29.0, 5)
+        xx = x - 86.0 * f + macro_w * (14.0 + 34.0 * f) * wx_macro + fine_w * 20.0 * wx_fine
+        yy = y + roll_disp + macro_w * (14.0 + 32.0 * f) * wy_macro + fine_w * 19.0 * wy_fine
 
-        local_depth = (r_slice * depth).clamp_min(0.14 * depth)
+        # Cauliflower turret domes: distinct rounded convective buds on cloud tops
+        lobe_3d = _fractal_3d(x, y, z, (135.0, 64.0, 32.0), (0.62, 0.42, 0.22), seed + 640, device, lx, ly, depth, ds)
+        local_depth = (r_slice * depth).clamp_min(0.22 * depth)
         h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
-        dome_scale = 1.18 if tall_turret else 1.0
-        dome_warp = (
-            dome_scale
-            * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0))
-            * (48.0 * noise(118.0, 6) + 22.0 * noise(56.0, 7) + 10.0 * fine)
-        )
-        zz = z_lcl + h_norm * (0.92 * depth) + dome_warp
+        dome_scale = 1.18 if tall_turret else 0.96
+        dome_warp = dome_scale * (0.14 + 0.86 * h_norm.clamp(0.0, 1.0)) * 38.0 * lobe_3d
+        zz = z_lcl + h_norm * (0.93 * depth) + dome_warp
 
         coord = torch.stack(
             [
@@ -190,76 +309,116 @@ def _sculpt_convective(
         )
         work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
 
-        edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
-        fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
-        taper = fade.square() * (3.0 - 2.0 * fade)
+        taper = _organic_taper(x, y, lx, ly, ds, seed + 5, device, span=340.0, margin=20.0, jitter=140.0)
+        base_gate = torch.sigmoid((z - z_lcl) / 13.0)
+        cap_gate = torch.sigmoid((1.04 - h_norm + 0.16 * lobe_3d) * 6.2)
 
-        base_gate = torch.sigmoid((z - z_lcl) / 14.0)
-        cap_gate = torch.sigmoid((1.04 - h_norm + 0.14 * q + 0.08 * r) * 6.5)
+        # Narrow (~15-25%) tattered semi-transparent rim + crisp high-contrast cauliflower core
+        fbm_rim = _fractal_3d(x, y, z, (95.0, 44.0, 21.0, 12.0), (0.44, 0.36, 0.28, 0.18), seed + 670, device, lx, ly, depth, ds)
+        # rim_mask is high ONLY on the narrow outer semi-transparent skirt, near 0 inside solid cores
+        rim_mask = torch.exp(-work / (0.62 * beta_core)) * (0.35 + 0.65 * em_slice)
+        # Sharp fractal inlets & wispy semi-transparent tendrils on the narrow rim
+        tatter = torch.sigmoid(2.65 * (fbm_rim + 0.06))
+        rim_carve = (1.0 - 0.86 * rim_mask) + 0.86 * rim_mask * (1.35 * tatter)
 
-        flank_exposure = (1.18 - 0.55 * cr_slice).clamp(0.35, 1.25)
-        upper_weight = h_norm.clamp(0.0, 1.25).pow(1.55)
-        entrainment = (
-            0.0014
-            + upper_weight * flank_exposure * (0.0095 + 0.0042 * q + 0.0038 * r + 0.0030 * fine)
-            + 0.0018 * (r + fine).clamp_min(0.0)
+        # Inside cores: bold cauliflower lobe density relief + bright crisp optical thickness
+        core_lobe = torch.exp((0.24 * lobe_3d * cm_slice + 0.16 * fbm_rim * em_slice).clamp(-0.65, 0.55))
+        core_boost = 1.0 + 0.34 * (1.0 - rim_mask) * cm_slice
+
+        # Gently taper upper flanks so convective towers narrow naturally toward cauliflower tops
+        upper_erode = 1.0 - 0.24 * h_norm.clamp(0.0, 1.25).pow(1.45) * (0.25 + 0.75 * rim_mask)
+
+        field[:, row : row + work.shape[1]] = (
+            work * taper * base_gate * cap_gate * rim_carve * core_lobe * core_boost * upper_erode
         ).clamp_min(0.0)
-        billow_gain = torch.exp(0.16 * r + 0.22 * fine - 0.04)
-        work = (work - entrainment).clamp_min(0.0) * taper * base_gate * cap_gate * billow_gain
-        field[:, row : row + work.shape[1]] = work
+
+    field = _add_3d_fractus(
+        field,
+        tau2d,
+        core_mask,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        ds=ds,
+        depth=depth,
+        seed=seed,
+        device=device,
+        loading=loading,
+        strength=strength,
+    )
     return field
 
 
-def _sculpt_stratocumulus(raw, *, nx, ny, nz, ds, depth, seed, device, kind="stratocumulus"):
-    """Sculpt 3D domed relief and wispy/ragged margins into stratocumulus float32 beta.
+def _sculpt_stratocumulus(
+    raw,
+    *,
+    nx,
+    ny,
+    nz,
+    ds,
+    depth,
+    seed,
+    device,
+    kind="stratocumulus",
+    loading=1.0,
+    strength=1.0,
+):
+    """Sculpt 3D domed cauliflower relief and narrow tattered rims into stratocumulus beta.
 
-    Eliminates flat uniform-thickness sheets by coupling two-scale horizontal thickness
-    support to spatially varying 3D billow domes, gentle LCL base undulation, and
-    flank-selective dry-air entrainment carving.
+    Produces bright optically thick billow-lobed cores with crisp 3D relief and narrow
+    (~15-25%) fractal semi-transparent outer fringes + clustered 3D fractus cloudlets.
     """
     lx, ly, dz = nx * ds, ny * ds, depth / nz
     field = torch.empty_like(raw)
     tau2d = raw.sum(0) * dz
-    k_core = max(3, int(round(190.0 / ds)) | 1)
-    k_broad = max(5, int(round(560.0 / ds)) | 1)
+    tau_smooth = _blur2d(tau2d, max(1.1, min(4.2, 40.0 / ds)))
+    core_mask = (1.0 - torch.exp(-tau_smooth / 4.8)).clamp(0.0, 1.0)
+    edge_mask = 1.0 - core_mask
+
+    k_core = max(3, int(round(180.0 / ds)) | 1)
+    k_broad = max(5, int(round(520.0 / ds)) | 1)
     sup_core = F.avg_pool2d(tau2d[None, None], k_core, 1, k_core // 2)[0, 0]
     sup_broad = F.avg_pool2d(tau2d[None, None], k_broad, 1, k_broad // 2)[0, 0]
 
     is_cast = kind == "stratocumulus_castellanus"
     is_lent = kind == "stratocumulus_lenticularis"
-    core_f = 1.0 - torch.exp(-sup_core / (2.4 if is_cast else 3.2))
-    broad_f = 1.0 - torch.exp(-sup_broad / (3.4 if is_cast else 4.2))
-    # Variable 3D vertical reach (0.24..0.96) breaks equal-thickness slabs
-    reach = (0.22 + 0.34 * broad_f + (0.42 if is_cast else 0.36) * core_f).clamp(0.22, 0.97)
-    flank = (1.15 - 0.50 * (sup_core / (sup_broad + 0.40)).clamp(0.0, 1.4)).clamp(0.35, 1.25)
+    core_f = 1.0 - torch.exp(-sup_core / (2.2 if is_cast else 3.0))
+    broad_f = 1.0 - torch.exp(-sup_broad / (3.2 if is_cast else 4.0))
+    reach = (0.30 + 0.30 * broad_f + (0.40 if is_cast else 0.34) * core_f).clamp(0.28, 0.97)
 
     z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
     x = torch.arange(nx, device=device)[None, None, :] * ds
     f = z / depth
     z_lcl_base = 0.09 * depth
-    amp_xy = 0.30 if is_lent else (0.58 if is_cast else 0.48)
+    amp_xy = 0.28 if is_lent else (0.58 if is_cast else 0.48)
+    beta_core = max(1e-4, 0.017 * loading * strength)
+    rim_strength = 0.40 if is_lent else 0.84
+
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
-        r_slice = reach[row : row + y.shape[1]]
-        fl_slice = flank[row : row + y.shape[1]]
+        r_slice = reach[row : row + y.shape[1]][None]
+        cm_slice = core_mask[row : row + y.shape[1]][None]
+        em_slice = edge_mask[row : row + y.shape[1]][None]
 
-        def noise(length, i):
-            return eddies(x, y, z, length, seed + 520 + i, device, lx, ly, depth)
+        wx_macro = _fractal_3d(x, y, z, (200.0, 96.0), (0.72, 0.36), seed + 521, device, lx, ly, depth, ds)
+        wy_macro = _fractal_3d(x, y, z, (190.0, 90.0), (0.72, 0.36), seed + 551, device, lx, ly, depth, ds)
+        wx_fine = _fractal_3d(x, y, z, (48.0, 24.0, 14.0), (0.58, 0.36, 0.20), seed + 581, device, lx, ly, depth, ds)
+        wy_fine = _fractal_3d(x, y, z, (46.0, 23.0, 14.0), (0.58, 0.36, 0.20), seed + 611, device, lx, ly, depth, ds)
 
-        q = noise(170.0, 0)
-        r = noise(80.0, 1)
-        fine = noise(34.0, 2)
-        lcl_w = eddies(x, y, z[:1], 1100.0, seed + 595, device, lx, ly, depth)[0]
-        z_lcl = z_lcl_base + 16.0 * torch.tanh(lcl_w * 0.65)
+        lcl_w = eddies(x, y, z[:1], 1100.0, seed + 625, device, lx, ly, depth)[0]
+        z_lcl = z_lcl_base + 14.0 * torch.tanh(lcl_w * 0.65)
 
-        xx = x - 46.0 * f + amp_xy * ((10.0 + 30.0 * f) * q + 18.0 * r + 8.0 * fine)
-        yy = y + amp_xy * ((10.0 + 28.0 * f) * noise(150.0, 3) + 16.0 * noise(70.0, 4) + 7.0 * noise(30.0, 5))
+        macro_w = amp_xy * (0.38 + 0.62 * em_slice)
+        fine_w = amp_xy * (0.24 + 0.90 * em_slice)
+        xx = x - 44.0 * f + macro_w * (14.0 + 28.0 * f) * wx_macro + fine_w * 20.0 * wx_fine
+        yy = y + macro_w * (14.0 + 26.0 * f) * wy_macro + fine_w * 18.0 * wy_fine
 
-        local_depth = (r_slice * depth).clamp_min(0.18 * depth)
+        lobe_3d = _fractal_3d(x, y, z, (155.0, 74.0, 36.0), (0.65, 0.40, 0.20), seed + 645, device, lx, ly, depth, ds)
+        local_depth = (r_slice * depth).clamp_min(0.26 * depth)
         h_norm = ((z - z_lcl) / local_depth).clamp_min(0.0)
-        dome_amp = 0.85 if is_lent else (1.15 if is_cast else 1.0)
-        dome_warp = dome_amp * (0.16 + 0.84 * h_norm.clamp(0.0, 1.0)) * (36.0 * noise(130.0, 6) + 18.0 * r + 8.0 * fine)
-        zz = z_lcl + h_norm * (0.90 * depth) + dome_warp
+        dome_amp = 0.72 if is_lent else (1.12 if is_cast else 0.92)
+        dome_warp = dome_amp * (0.16 + 0.84 * h_norm.clamp(0.0, 1.0)) * 32.0 * lobe_3d
+        zz = z_lcl + h_norm * (0.91 * depth) + dome_warp
 
         coord = torch.stack(
             [
@@ -271,35 +430,63 @@ def _sculpt_stratocumulus(raw, *, nx, ny, nz, ds, depth, seed, device, kind="str
         )
         work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
 
-        edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
-        fade = ((edge - 24.0) / 310.0).clamp(0.0, 1.0)
-        taper = fade.square() * (3.0 - 2.0 * fade)
+        taper = _organic_taper(x, y, lx, ly, ds, seed + 11, device, span=380.0, margin=22.0, jitter=160.0)
+        base_gate = torch.sigmoid((z - z_lcl) / 15.0)
+        cap_gate = torch.sigmoid((1.04 - h_norm + 0.14 * lobe_3d) * 5.8)
 
-        base_gate = torch.sigmoid((z - z_lcl) / 16.0)
-        cap_gate = torch.sigmoid((1.03 - h_norm + 0.14 * q + 0.08 * r) * 6.0)
+        fbm_rim = _fractal_3d(x, y, z, (105.0, 48.0, 23.0, 13.0), (0.44, 0.36, 0.28, 0.18), seed + 675, device, lx, ly, depth, ds)
+        rim_mask = torch.exp(-work / (0.60 * beta_core)) * (0.32 + 0.68 * em_slice)
+        tatter = torch.sigmoid((1.8 if is_lent else 2.55) * (fbm_rim + 0.06))
+        rim_carve = (1.0 - rim_strength * rim_mask) + rim_strength * rim_mask * (1.32 * tatter)
 
-        # Edge-selective entrainment carves ragged tendrils & billow clefts
-        ent_scale = 0.45 if is_lent else 1.0
-        upper_w = h_norm.clamp(0.0, 1.25).pow(1.4)
-        entrainment = (
-            ent_scale
-            * (
-                0.0008
-                + upper_w * fl_slice * (0.0058 + 0.0032 * q + 0.0028 * r + 0.0024 * fine)
-                + 0.0014 * (r + fine).clamp_min(0.0)
-            )
-        ).clamp_min(0.0)
-        billow_gain = torch.exp((0.10 if is_lent else 0.15) * r + (0.12 if is_lent else 0.19) * fine - 0.03)
+        core_lobe = torch.exp(((0.10 if is_lent else 0.18) * lobe_3d * cm_slice + (0.08 if is_lent else 0.14) * fbm_rim * em_slice).clamp(-0.6, 0.5))
+        core_boost = 1.0 + 0.24 * (1.0 - rim_mask) * cm_slice
+
         field[:, row : row + work.shape[1]] = (
-            (work - entrainment).clamp_min(0.0) * taper * base_gate * cap_gate * billow_gain
+            work * taper * base_gate * cap_gate * rim_carve * core_lobe * core_boost
+        ).clamp_min(0.0)
+
+    if kind in FRACTUS_KINDS:
+        field = _add_3d_fractus(
+            field,
+            tau2d,
+            core_mask,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            ds=ds,
+            depth=depth,
+            seed=seed,
+            device=device,
+            loading=loading,
+            strength=strength,
         )
     return field
 
 
-def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False, kind=""):
+def _sculpt_general(
+    raw,
+    *,
+    nx,
+    ny,
+    nz,
+    ds,
+    depth,
+    seed,
+    device,
+    is_ground=False,
+    kind="",
+    loading=1.0,
+    strength=1.0,
+):
     """3D shear/turbulence refinement for stratiform, wave, cirrus, and ground fog layers."""
     lx, ly, dz = nx * ds, ny * ds, depth / nz
     field = torch.empty_like(raw)
+    tau2d = raw.sum(0) * dz
+    tau_smooth = _blur2d(tau2d, max(1.1, min(4.2, 38.0 / ds)))
+    core_mask = (1.0 - torch.exp(-tau_smooth / 4.8)).clamp(0.0, 1.0)
+    edge_mask = 1.0 - core_mask
+
     z = (torch.arange(nz, device=device)[:, None, None] + 0.5) * dz
     x = torch.arange(nx, device=device)[None, None, :] * ds
     f = z / depth
@@ -308,30 +495,33 @@ def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False
     is_wave = kind in WAVE_KINDS
     is_ice = kind in ICE_KINDS
     if is_uniform:
-        amp_xy, z_warp, dil_base, shear_x = 0.16, 0.06, 0.0, 12.0
+        amp_xy, z_warp, shear_x = 0.14, 0.05, 12.0
     elif is_wave:
-        amp_xy, z_warp, dil_base, shear_x = 0.36, 0.11, 0.00045, 42.0
+        amp_xy, z_warp, shear_x = 0.36, 0.09, 40.0
     elif is_ice:
-        amp_xy, z_warp, dil_base, shear_x = 0.55, 0.10, 0.0003, 96.0
+        amp_xy, z_warp, shear_x = 0.56, 0.09, 92.0
     elif is_ground:
-        amp_xy, z_warp, dil_base, shear_x = 0.32, 0.08, 0.00035, 22.0
+        amp_xy, z_warp, shear_x = 0.28, 0.07, 20.0
     else:
-        amp_xy, z_warp, dil_base, shear_x = 0.68, 0.13, 0.00085, 60.0
+        amp_xy, z_warp, shear_x = 0.62, 0.11, 56.0
+
+    beta_core = max(1e-4, 0.016 * loading * strength)
+    use_feather = not is_ground and kind not in ("cirrostratus", "altostratus", "haze")
+    rim_strength = 0.42 if kind in ("lee_waves", "veil") else 0.78
 
     for row in range(0, ny, 72):
         y = torch.arange(row, min(ny, row + 72), device=device)[None, :, None] * ds
+        cm_slice = core_mask[row : row + y.shape[1]][None]
+        em_slice = edge_mask[row : row + y.shape[1]][None]
 
-        def noise(length, i):
-            return eddies(x, y, z, length, seed + 500 + i, device, lx, ly, depth)
-
-        q = noise(160.0, 0)
-        r = noise(76.0, 1)
-        fine = noise(34.0, 2)
-        xx = x - shear_x * f + amp_xy * (26.0 * q + 14.0 * r)
-        yy = y + amp_xy * (24.0 * noise(140.0, 3) + 12.0 * noise(68.0, 4))
-        # Preserve ground contact for uniform_mist/ground fog by scaling z_warp with altitude f
+        q = eddies(x, y, z, 165.0, seed + 500, device, lx, ly, depth)
+        r = eddies(x, y, z, 74.0, seed + 501, device, lx, ly, depth)
+        fine = eddies(x, y, z, max(ds * 1.15, 26.0), seed + 502, device, lx, ly, depth)
+        w_scale = 1.0 if is_ground else (0.42 + 0.58 * em_slice)
+        xx = x - shear_x * f + amp_xy * w_scale * (24.0 * q + 14.0 * r + 6.5 * fine)
+        yy = y + amp_xy * w_scale * (22.0 * eddies(x, y, z, 150.0, seed + 503, device, lx, ly, depth) + 12.0 * eddies(x, y, z, 68.0, seed + 504, device, lx, ly, depth))
         z_warp_eff = z_warp * (f.clamp(0.0, 1.0) if is_ground else 1.0)
-        zz = z + z_warp_eff * depth * (0.6 * q + 0.4 * r)
+        zz = z + z_warp_eff * depth * (0.65 * q + 0.35 * r)
         coord = torch.stack(
             [
                 xx * (2.0 / max(ds, lx - ds)) - 1.0,
@@ -341,17 +531,48 @@ def _sculpt_general(raw, *, nx, ny, nz, ds, depth, seed, device, is_ground=False
             dim=-1,
         )
         work = F.grid_sample(raw[None, None], coord[None], padding_mode="zeros", align_corners=True)[0, 0]
-        edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
-        fade_span = 140.0 if is_uniform else 310.0
-        fade = ((edge - (10.0 if is_uniform else 24.0)) / fade_span).clamp(0.0, 1.0)
-        taper = fade.square() * (3.0 - 2.0 * fade)
+        if is_uniform:
+            edge = torch.minimum(torch.minimum(x, lx - ds - x), torch.minimum(y, ly - ds - y))
+            fade = ((edge - 10.0) / 140.0).clamp(0.0, 1.0)
+            taper = fade.square() * (3.0 - 2.0 * fade)
+        else:
+            taper = _organic_taper(x, y, lx, ly, ds, seed + 13, device, span=320.0, margin=18.0, jitter=120.0)
         top = ((depth - z) / max(24.0, 0.14 * depth)).clamp(0.0, 1.0)
         base_g = 1.0 if is_ground else (z / max(20.0, 0.10 * depth)).clamp(0.0, 1.0)
-        dil = dil_base * (1.0 + 0.5 * r + 0.4 * fine).clamp_min(0.0)
-        gain_r = 0.05 if is_uniform else (0.08 if is_ground else 0.14)
-        gain_f = 0.05 if is_uniform else (0.10 if is_ground else 0.16)
-        field[:, row : row + work.shape[1]] = (work - dil).clamp_min(0.0) * taper * top * base_g * torch.exp(
-            gain_r * r + gain_f * fine - 0.02
+
+        if is_uniform or is_ground:
+            gain_r = 0.04 if is_uniform else 0.07
+            gain_f = 0.04 if is_uniform else 0.08
+            gain = torch.exp(gain_r * r + gain_f * fine - 0.01)
+            edge_mod = 1.0
+        else:
+            fbm_rim = 0.45 * q + 0.35 * r + 0.25 * fine
+            rough_core = 0.08 * q + 0.05 * r
+            rough_edge = 0.14 * q + 0.12 * r + 0.10 * fine
+            gain = torch.exp((cm_slice * rough_core + em_slice * rough_edge - 0.01).clamp(-0.6, 0.5))
+            if use_feather:
+                rim_mask = torch.exp(-work / (0.60 * beta_core)) * (0.30 + 0.70 * em_slice)
+                tatter = torch.sigmoid(2.35 * (fbm_rim + 0.06))
+                edge_mod = (1.0 - rim_strength * rim_mask) + rim_strength * rim_mask * (1.32 * tatter)
+            else:
+                edge_mod = 1.0
+
+        field[:, row : row + work.shape[1]] = (work * taper * top * base_g * gain * edge_mod).clamp_min(0.0)
+
+    if kind in FRACTUS_KINDS:
+        field = _add_3d_fractus(
+            field,
+            tau2d,
+            core_mask,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            ds=ds,
+            depth=depth,
+            seed=seed,
+            device=device,
+            loading=loading,
+            strength=strength,
         )
     return field
 
@@ -370,12 +591,12 @@ def _generate_once(
     roll_amp=1.0,
     roll_bias=0.0,
     roll_shift_amp=0.0,
-    intermittency=0.68,
+    intermittency=0.72,
     bias_offset=0.0,
 ):
     lx, ly = nx * ds, ny * ds
     wind_deg = 0.0 if cloud_type == "streets" else 18.0
-    scale_factor = 1.85 if cloud_type == "streets" else 1.55
+    scale_factor = 1.55 if cloud_type == "streets" else 1.12
     cfg = Scene(
         seed=seed,
         grid_m=ds,
@@ -452,6 +673,8 @@ def _generate_once(
                 roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
                 spacing=SPACING,
                 tall_turret=p.kind == "congestus",
+                loading=p.loading,
+                strength=cfg.strength,
             )
         elif p.kind in STRATOCUMULUS_KINDS:
             sculpted = _sculpt_stratocumulus(
@@ -464,6 +687,8 @@ def _generate_once(
                 seed=seed + 131 * idx,
                 device=device,
                 kind=p.kind,
+                loading=p.loading,
+                strength=cfg.strength,
             )
         else:
             sculpted = _sculpt_general(
@@ -477,6 +702,8 @@ def _generate_once(
                 device=device,
                 is_ground=p.kind in GROUND_KINDS,
                 kind=p.kind,
+                loading=p.loading,
+                strength=cfg.strength,
             )
 
         if len(layer_list) == 1:
@@ -510,7 +737,7 @@ def generate(
     roll_amp=None,
     roll_bias=0.0,
     roll_shift_amp=0.0,
-    intermittency=0.68,
+    intermittency=0.72,
     target_fraction=None,
 ):
     eff_roll_amp = (1.0 if roll else 0.0) if roll_amp is None else float(roll_amp)
@@ -571,7 +798,7 @@ def describe(
     roll_amp=1.0,
     roll_bias=0.0,
     roll_shift_amp=0.0,
-    intermittency=0.68,
+    intermittency=0.72,
     layer_list=None,
 ):
     nz, ny, nx = beta.shape
@@ -680,7 +907,7 @@ def main():
     parser.add_argument("--roll-amp", type=float, default=None, help="decoupled roll updraft amplitude")
     parser.add_argument("--roll-bias", type=float, default=0.0, help="decoupled mean moisture offset")
     parser.add_argument("--roll-shift", type=float, default=0.0, help="decoupled periodic lateral displacement (m)")
-    parser.add_argument("--intermittency", type=float, default=0.68, help="along-wind cloud street break-up [0..1]")
+    parser.add_argument("--intermittency", type=float, default=0.72, help="along-wind cloud street break-up [0..1]")
     parser.add_argument("--target-fraction", type=float, default=None, help="match tau>0.5 coverage fraction")
     parser.add_argument("--ground-image", type=Path, default=None, help="optional RGB map embedded on ground plane")
     parser.add_argument("--data-only", action="store_true")

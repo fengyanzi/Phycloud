@@ -35,3 +35,11 @@ PhyCloud 已将原有分散的 `cloudsim_v5/`、`street3d/` 与历史 `cloudatla
 3. **7 类层积云家族与三维穹顶起伏**：新增 `stratocumulus_lenticularis`、`stratocumulus_castellanus`、`stratocumulus_cumulogenitus`；全系列层积云改为空间变化 3D 云顶 `top(x, y)` 与起伏底面 `bot(x, y)`，打破完全等厚度伪影；`street3d/build.py` 新增 `_sculpt_stratocumulus` 专用三维形态雕刻器。
 4. **边缘微结构雕刻与三维光影增强**：`transport.py` 扩展至 4 倍频亚网格涡旋 + 边缘选择性干空气夹卷雕刻，并升级暖日光直射与冷天光漫射双分量着色，显著提升立体感与云缘自然度。
 5. **物理多层配方扩展与 `street3d` 多步长采样修复**：单层扩展至 32 类（新增 `altostratus`、`cirrocumulus` 等），多层配方扩展至 22 组；修复 `street3d/build.py` 中含 1.75× 粗网格冰云/霾层时的跨尺度世界坐标采样对齐。
+### v7.1 — 三维形态真实度与体积光影重构（2026-12-14）
+1. **三维云体核缘解耦与羽化边缘（`street3d/build.py`）**：将 `cloudsim_v5/transport.py` 的核缘分离机制引入三维体场构建——厚实云核（`core_mask`）仅保留大尺度平滑隆起以消除内部碎噪/泡沫块感，外缘与侧面（`edge_mask`）采用乘法羽化替代硬截断减法夹卷，并消除小云团被压扁的伪影。
+2. **三维耦合半透明碎云（`_add_3d_fractus`）与有机边界衰减（`_organic_taper`）**：在主云团周围湿润夹卷晕与间隙中生成真三维半透明碎云；使用噪声扰动边界渐隐替代直线矩形框截断。
+3. **三维 Perlin-Worley 细节纹理与双八度多次散射（`street3d/app.js`、`street3d/volume.glsl`）**：将 `uDetail` 由纯白噪声升级为可无缝平铺的 48³ RGBA8 三维 Worley 卷云隆起 + 平滑 fBm 纹理，着色器改为边缘门控微结构；光照线程升级为三指数近似双八度多次散射与柔和地表半影，着色器引入双叶 Henyey-Greenstein 相函数、Beer-Powder 自对比度与厚核体积法线受光起伏。
+### v7.2 — 多尺度分形菜花轮廓与窄幅半透明外缘（2026-12-14）
+1. **恢复平流扩散抹平的高频分形轮廓（`street3d/build.py`）**：新增 `_fractal_3d`（4 倍频三维湍流直至体素奈奎斯特尺度），对云体施加多尺度三维域扭曲与中尺度菜花团瓣隆起，消除平滑“棉花糖/喷枪块”感。
+2. **窄幅半透明撕裂外缘（约 15–25% 宽度）与层次化碎云（`street3d/build.py`）**：收缩外缘门控 `rim_mask` 仅作用于窄幅半透明边缘，结合高对比度分形撕裂（`sigmoid(2.65 * fbm_rim)`）与厚核增益（`core_boost`），使明亮致密云核与细碎半透明云边清晰衔接；提高 `_add_3d_fractus` 阈值形成离散层次化伴生碎云。
+3. **锐利地表投影与三倍频边缘着色（`street3d/app.js`、`street3d/volume.glsl`）**：收紧地表云影半影模糊（`r=2`, `0.72 direct + 0.28 soft`）并增强直射阴影深度；着色器升级为三倍频 `uDetail` 窄缘分形雕刻，显著拉近三维仿真与真实高分遥感云图（及二维基准）的形态拟真度。
