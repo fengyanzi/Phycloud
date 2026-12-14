@@ -1,0 +1,11 @@
+[project]
+name = "cloudsim"
+version = "1.0.0"
+description = "Cloud and haze synthesis for a single clear RGB image"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = ["numpy>=1.24", "pillow>=10"]
+
+[tool.setuptools.packages.find]
+include = ["cloudsim*"]
