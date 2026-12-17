@@ -100,7 +100,17 @@ def main():
     group.add_argument("--html", type=Path, help="Check a repacked viewer against the given folder")
     group.add_argument("--no-html", action="store_true", help="Only check NPZ data")
     args = parser.parse_args()
-    html = None if args.no_html else (args.html or args.folder / "CloudStreets_3D.html")
+    if args.no_html:
+        html = None
+    elif args.html:
+        html = args.html
+    else:
+        default_html = args.folder / "CloudStreets_3D.html"
+        if default_html.exists():
+            html = default_html
+        else:
+            candidates = sorted(args.folder.glob("PhyCloud3D_*.html"))
+            html = candidates[0] if len(candidates) == 1 else default_html
     print(json.dumps(inspect(args.folder, html, args.labels), indent=2, allow_nan=False))
 
 

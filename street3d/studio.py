@@ -27,7 +27,46 @@ import uuid
 
 import numpy as np
 from PIL import Image
+import sys
+import types
 import torch
+
+# Python <3.11 environments (e.g. shared venvs) may have anyio without exceptiongroup.
+try:
+    import exceptiongroup as _eg  # noqa: F401
+except ImportError:
+    if sys.version_info < (3, 11):
+        _eg_mod = types.ModuleType("exceptiongroup")
+
+        class _BaseExceptionGroup(BaseException):
+            def __init__(self, message, exceptions):
+                super().__init__(message)
+                self.message = message
+                self.exceptions = tuple(exceptions)
+
+            def subgroup(self, condition):
+                matched = [
+                    e for e in self.exceptions
+                    if (isinstance(e, condition) if isinstance(condition, type) else condition(e))
+                ]
+                return type(self)(self.message, matched) if matched else None
+
+            def split(self, condition):
+                yes, no = [], []
+                for e in self.exceptions:
+                    (yes if (isinstance(e, condition) if isinstance(condition, type) else condition(e)) else no).append(e)
+                return (
+                    type(self)(self.message, yes) if yes else None,
+                    type(self)(self.message, no) if no else None,
+                )
+
+        class _ExceptionGroup(_BaseExceptionGroup, Exception):
+            pass
+
+        _eg_mod.BaseExceptionGroup = _BaseExceptionGroup
+        _eg_mod.ExceptionGroup = _ExceptionGroup
+        sys.modules["exceptiongroup"] = _eg_mod
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -92,11 +131,33 @@ def _detect_hardware() -> dict:
         page_size = os.sysconf("SC_PAGE_SIZE")
         ram_gb = round((pages * page_size) / (1024**3), 1)
     except Exception:
-        pass
+        if os.name == "nt":
+            try:
+                import ctypes
 
-    if has_cuda and vram_gb >= 16:
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                stat = _MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    ram_gb = round(stat.ullTotalPhys / (1024**3), 1)
+            except Exception:
+                pass
+
+    if has_cuda and vram_gb >= 15.0:
         rec = "high"
-    elif has_cuda and vram_gb >= 6:
+    elif has_cuda and vram_gb >= 5.5:
         rec = "balanced"
     else:
         rec = "preview"
