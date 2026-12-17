@@ -15,6 +15,8 @@ uniform vec3 eye,forwardDir,rightDir,upDir,sun;
 uniform vec3 uLow,uHigh,uTint,uThinTint;
 uniform float uPadKm,uVertScale;
 uniform float gain,ortho,quality,slicePos,scale,scaleThin,compareSplit;
+uniform float uTime,uEvolve;
+uniform vec2 uWindUV;
 uniform bool shadow,gridOn,heat,cut,useGround,isFog,hasThinChannel;
 out vec4 color;
 float sat(float x){return clamp(x,0.,1.);}
@@ -35,11 +37,94 @@ vec3 sky(vec3 ray){
  col=mix(col,vec3(.036,.19,.494),smoothstep(.2,1.,y));
  return col+vec3(1.,.83,.59)*(.25*pow(cosSun,11.)+.48*pow(cosSun,135.)+2.*pow(cosSun,3700.));
 }
+vec2 advectXY(vec2 xy,float zNorm,float shearMul){
+ if(uTime<=0.)return xy;
+ float shear=1.+.28*shearMul*(zNorm-.35);
+ vec2 perp=vec2(-uWindUV.y,uWindUV.x);
+ return fract(xy-uWindUV*(uTime*shear)-perp*(.04*shearMul*(zNorm-.35)*uTime));
+}
+float tileWeight1D(float x){
+ float d=.5-abs(fract(x)-.5);
+ return smoothstep(.07,.43,d);
+}
+// Seamless 4-tile half-period partition of unity: zero weight on all texture edges (kills + seams)
+float sample3DSeamless(sampler3D tex,vec3 q){
+ if(uTime<=0.)return textureLod(tex,q,0.).x;
+ vec2 u0=fract(q.xy);
+ vec2 u1=fract(q.xy+vec2(.5));
+ float wx=tileWeight1D(u0.x);
+ float wy=tileWeight1D(u0.y);
+ float w00=wx*wy, w10=(1.-wx)*wy, w01=wx*(1.-wy), w11=(1.-wx)*(1.-wy);
+ float v=0.;
+ if(w00>.002) v+=w00*textureLod(tex,vec3(u0.x,u0.y,q.z),0.).x;
+ if(w10>.002) v+=w10*textureLod(tex,vec3(u1.x,u0.y,q.z),0.).x;
+ if(w01>.002) v+=w01*textureLod(tex,vec3(u0.x,u1.y,q.z),0.).x;
+ if(w11>.002) v+=w11*textureLod(tex,vec3(u1.x,u1.y,q.z),0.).x;
+ return v;
+}
+vec2 sampleLitSeamless(vec3 q){
+ if(uTime<=0.)return textureLod(uLit,q,0.).rg;
+ vec2 u0=fract(q.xy);
+ vec2 u1=fract(q.xy+vec2(.5));
+ float wx=tileWeight1D(u0.x);
+ float wy=tileWeight1D(u0.y);
+ float w00=wx*wy, w10=(1.-wx)*wy, w01=wx*(1.-wy), w11=(1.-wx)*(1.-wy);
+ vec2 v=vec2(0.);
+ if(w00>.002) v+=w00*textureLod(uLit,vec3(u0.x,u0.y,q.z),0.).rg;
+ if(w10>.002) v+=w10*textureLod(uLit,vec3(u1.x,u0.y,q.z),0.).rg;
+ if(w01>.002) v+=w01*textureLod(uLit,vec3(u0.x,u1.y,q.z),0.).rg;
+ if(w11>.002) v+=w11*textureLod(uLit,vec3(u1.x,u1.y,q.z),0.).rg;
+ return v;
+}
+float sampleShadeSeamless(vec2 su,vec2 sizeXY){
+ vec2 u0=fract(su);
+ vec2 u1=fract(su+vec2(.5));
+ float wx=tileWeight1D(u0.x);
+ float wy=tileWeight1D(u0.y);
+ float w00=wx*wy, w10=(1.-wx)*wy, w01=wx*(1.-wy), w11=(1.-wx)*(1.-wy);
+ vec2 denom=sizeXY+vec2(2.*uPadKm);
+ float v=0.;
+ if(w00>.002) v+=w00*texture(uShade,(vec2(u0.x,u0.y)*sizeXY+vec2(uPadKm))/denom).r;
+ if(w10>.002) v+=w10*texture(uShade,(vec2(u1.x,u0.y)*sizeXY+vec2(uPadKm))/denom).r;
+ if(w01>.002) v+=w01*texture(uShade,(vec2(u0.x,u1.y)*sizeXY+vec2(uPadKm))/denom).r;
+ if(w11>.002) v+=w11*texture(uShade,(vec2(u1.x,u1.y)*sizeXY+vec2(uPadKm))/denom).r;
+ return v;
+}
+float moistureCycle(vec2 xy,float zNorm,float evoT){
+ vec3 c1=vec3(xy*1.05,zNorm*.32)+vec3(.024,-.016,.026)*evoT;
+ vec3 c2=vec3(xy*2.15+vec2(.37,.61),zNorm*.50)+vec3(-.019,.023,-.021)*evoT;
+ float m=.60*textureLod(uDetail,c1,0.).g+.40*textureLod(uDetail,c2,0.).r;
+ return clamp((m-.50)*3.2,-1.,1.);
+}
 vec3 sea(vec3 p,vec3 ray,float dist,vec3 low,vec3 high,vec3 size,bool useShadow){
- vec2 q=(p.xy+(low.z/uVertScale)*sun.xy/max(.08,sun.z)-low.xy+vec2(uPadKm))/(size.xy+vec2(2.*uPadKm));
+ vec2 shadowP=p.xy+(low.z/uVertScale)*sun.xy/max(.08,sun.z);
  float direct=1.;
- if(useShadow && shadow && all(greaterThan(q,vec2(0)))&&all(lessThan(q,vec2(1))))
-     direct=texture(uShade,q).r;
+ if(useShadow && shadow){
+   vec2 qDom=(shadowP-low.xy)/size.xy;
+   if(uTime>0.){
+     // Restrict dynamic cloud shadows strictly to the cloud domain footprint (zero outer-ocean tiling)
+     float inMask=smoothstep(0.,.06,min(qDom.x,1.-qDom.x))*smoothstep(0.,.06,min(qDom.y,1.-qDom.y));
+     if(inMask>.001){
+       vec2 su=advectXY(qDom,.35,1.);
+       float sh=sampleShadeSeamless(su,size.xy);
+       if(uEvolve>0.){
+         float evoT=uTime*uEvolve;
+         float evoMix=sat(evoT*.40);
+         float anom=moistureCycle(su,.35,evoT);
+         float diss=smoothstep(-.08,-.82,anom)*evoMix;
+         float form=smoothstep(.10,.80,anom)*evoMix;
+         float shBirth=sampleShadeSeamless(fract(su+vec2(.37,.23)-uWindUV*(uTime*.32)),size.xy);
+         sh=mix(sh,1.,.60*diss);
+         sh=min(sh,mix(1.,shBirth,.55*form));
+       }
+       direct=mix(1.,clamp(sh,0.,1.),inMask);
+     }
+   }else{
+     vec2 q=(shadowP-low.xy+vec2(uPadKm))/(size.xy+vec2(2.*uPadKm));
+     if(all(greaterThan(q,vec2(0)))&&all(lessThan(q,vec2(1))))
+       direct=texture(uShade,q).r;
+   }
+ }
  if(useGround){
    vec2 guv=(p.xy-low.xy)/size.xy;
    if(all(greaterThanEqual(guv,vec2(0)))&&all(lessThanEqual(guv,vec2(1)))){
@@ -122,25 +207,54 @@ void main(){
    vec3 physSize=vec3(size.xy,max(.05,uHigh.z-uLow.z));
    vec3 gradStep=vec3(.007,.007,.020);
    vec3 sunQStep=vec3(sun.x/physSize.x,sun.y/physSize.y,sun.z/physSize.z);
+   float evoT=uTime*uEvolve;
+   float evoMix=uTime>0.?sat(evoT*.40):0.;
    for(int i=0;i<1200;i++){
      if(pos>=last||T<.004)break;
      vec3 pWorld=origin+pos*ray;
      vec3 q=(pWorld-low)/size;
-     float rawSig=textureLod(uField,q,0.).x;
-     float rawThin=hasThinChannel?textureLod(uThinField,q,0.).x:0.;
+     vec3 qAdv=vec3(advectXY(q.xy,q.z,1.),q.z);
+     vec3 qThinAdv=hasThinChannel?vec3(advectXY(q.xy,q.z,.72),q.z):qAdv;
+     float rawSig=sample3DSeamless(uField,qAdv);
+     float rawThin=hasThinChannel?sample3DSeamless(uThinField,qThinAdv):0.;
+     float anom=0.;
+     float diss=0.;
+     float form=0.;
+     float birthW=0.;
+     if(evoMix>0.001){
+       anom=moistureCycle(qAdv.xy,q.z,evoT);
+       diss=smoothstep(-.08,-.85,anom)*evoMix;
+       form=smoothstep(.10,.82,anom)*evoMix;
+       birthW=form*.62;
+       if(birthW>0.004){
+         vec3 qBirth=vec3(fract(qAdv.xy+vec2(.37,.23)-uWindUV*(uTime*.32)),q.z);
+         rawSig=max(rawSig,sample3DSeamless(uField,qBirth)*birthW);
+         if(hasThinChannel){
+           vec3 qBirthT=vec3(fract(qThinAdv.xy+vec2(.37,.23)-uWindUV*(uTime*.22)),q.z);
+           rawThin=max(rawThin,sample3DSeamless(uThinField,qBirthT)*birthW*.72);
+         }
+       }
+       // Balanced gentle dissipation and convective growth
+       rawSig=max(0.,rawSig*(1.-.62*diss)-.11*diss);
+       rawSig=clamp(rawSig*(1.+.30*form),0.,1.);
+       if(hasThinChannel){
+         rawThin=max(0.,rawThin*(1.-.48*diss)-.04*diss);
+         rawThin=clamp(rawThin*(1.+.32*form),0.,1.);
+       }
+     }
      if(rawSig<.0006 && rawThin<.0008){
        pos+=baseStep*2.25;
        continue;
      }
      float stepLen=baseStep*mix(.85,1.,sat(max(rawSig,rawThin)*4.5));
      float signal=rawSig;
-     vec3 qSample=q;
+     vec3 qSample=qAdv;
      float edgeTone=1.;
      float microRelief=1.;
      float billowVal=.5;
      if(detail && !isFog && rawSig>.0008){
        float rimW=exp(-rawSig*3.15);
-       vec3 wp=q*physSize;
+       vec3 wp=qAdv*physSize-vec3(0.,0.,.055*evoT);
        vec4 d1=textureLod(uDetail,wp*.62,0.);
        vec4 d2=textureLod(uDetail,wp*1.62,0.);
        vec4 d3=textureLod(uDetail,wp*3.80,0.);
@@ -148,8 +262,16 @@ void main(){
        vec3 w2=vec3(d2.a-.5, .5-d2.b, (d2.b+d2.a-1.)*.6);
        vec3 w3=vec3(d3.b-.5, d3.a-.5, (d3.a-d3.b)*.6);
        vec3 shift=(.008+.042*rimW)*w1+(.004+.022*rimW)*w2+(.014*rimW)*w3;
-       qSample=q+shift/physSize;
-       signal=textureLod(uField,qSample,0.).x;
+       qSample=vec3(fract(qAdv.xy+shift.xy/physSize.xy),clamp(qAdv.z+shift.z/physSize.z,0.,1.));
+       signal=sample3DSeamless(uField,qSample);
+       if(evoMix>0.001){
+         if(birthW>0.004){
+           vec3 qBirthS=vec3(fract(qSample.xy+vec2(.37,.23)-uWindUV*(uTime*.32)),qSample.z);
+           signal=max(signal,sample3DSeamless(uField,qBirthS)*birthW);
+         }
+         signal=max(0.,signal*(1.-.62*diss)-.11*diss);
+         signal=clamp(signal*(1.+.30*form),0.,1.);
+       }
        vec4 d4=rimW>.06?textureLod(uDetail,wp*8.40,0.):vec4(.5);
        float billow=.48*d1.r+.28*d2.r+.16*d3.r+.08*d4.r;
        float wisp=.30*d1.g+.30*d2.g+.24*d3.g+.16*d4.g;
@@ -167,7 +289,7 @@ void main(){
      float betaTot=betaThick+betaThin;
      if(betaTot>0.000003){
        float physStep=stepLen*length(vec3(ray.xy,ray.z*invVert));
-       vec2 light=textureLod(uLit,qSample,0.).rg;
+       vec2 light=sampleLitSeamless(qSample);
        float skyVis=light.g;
        vec3 sunTone=mix(vec3(1.08,.82,.60),vec3(1.01,.995,.975),smoothstep(.14,.68,sun.z));
        float distFade=1.-exp(-pos*.009);
@@ -189,6 +311,7 @@ void main(){
            float slopeMod=1.;
            float screenShade=1.;
            if(!isFog && reliefW>.08){
+             // Fast single-tap finite differences for micro-relief (saves ~60% texture fetches)
              float gx=textureLod(uField,qSample+vec3(gradStep.x,0.,0.),0.).x
                      -textureLod(uField,qSample-vec3(gradStep.x,0.,0.),0.).x;
              float gy=textureLod(uField,qSample+vec3(0.,gradStep.y,0.),0.).x
@@ -219,7 +342,7 @@ void main(){
          if(betaThin>0.000003){
            // Silky translucent haze/veil: forward-scattering airlight, zero gritty noise
            extThin=betaThin*.30;
-           vec2 lightT=textureLod(uLit,q,0.).rg;
+           vec2 lightT=sampleLitSeamless(qThinAdv);
            float thinLuma=(.44+.16*lightT.g+.38*mix(lightT.r,max(lightT.r,.72),.35)*mix(1.,phase,.18))*(.90+.12*sun.z);
            srcThin=(thinLuma*sunTone)*uThinTint;
          }

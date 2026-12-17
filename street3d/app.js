@@ -11,6 +11,7 @@ let activeSun,activeGain,worker,busy=false,desired=null;
 const u={}, clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), add=(a,b,k=1)=>a.map((x,i)=>x+b[i]*k);
 let camera,cut=false,ready=false,drawID=0,highTimer,noticeTimer,sliderTimer;
 let compareOn=false, compareSplit=0.5;
+let animOn=false, simTime=0, lastAnimMs=0, animRAF=0;
 
 // Studio mode state
 let studioActive=!!scene.studioMode;
@@ -185,7 +186,7 @@ function setup(){
   gl.linkProgram(prog);
   if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
-  for(const key of 'res eye forwardDir rightDir upDir sun uLow uHigh uTint uThinTint uPadKm uVertScale gain ortho quality slicePos scale scaleThin compareSplit shadow gridOn heat cut detail useGround isFog hasThinChannel'.split(' '))
+  for(const key of 'res eye forwardDir rightDir upDir sun uLow uHigh uTint uThinTint uPadKm uVertScale gain ortho quality slicePos scale scaleThin compareSplit uTime uEvolve uWindUV shadow gridOn heat cut detail useGround isFog hasThinChannel'.split(' '))
     u[key]=gl.getUniformLocation(prog,key);
   ['uField','uLit','uShade','uWaves','uDetail','uGround','uThinField'].forEach((k,i)=>gl.uniform1i(gl.getUniformLocation(prog,k),i));
   gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
@@ -193,6 +194,12 @@ function setup(){
   lights=makeTexture(1,true,gl.RG8,gl.RG,null,false,1,1,1);
   shade=makeTexture(2,false,gl.R8,gl.RED,null,false,1,1);
   thinTex=makeTexture(6,true,gl.R8,gl.RED,new Uint8Array([0]),false,1,1,1);
+  for(const [unit,tex] of [[0,fieldTex],[1,lights],[6,thinTex]]){
+    gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_3D,tex);
+    gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_T,gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_R,gl.CLAMP_TO_EDGE);
+  }
   if(field)uploadVolumeTextures();
 
   const randoms=new Uint8Array(256*256*2);
@@ -372,6 +379,13 @@ function draw(low){
   gl.uniform1f(u.gain,activeGain);gl.uniform1f(u.scale,scale);
   gl.uniform1f(u.scaleThin,scene.scaleThin||0);
   gl.uniform1f(u.compareSplit,compareOn?compareSplit:0);
+  const windSpd=(scene.cfg?.wind_speed??8)*(+($('windMul')?.value??120)/100);
+  const windRad=(+($('windDir')?.value??35))*rad;
+  // Visual time-lapse factor (18x real-time) for smooth observable cloud drift across km-scale domain
+  const advSpeed=windSpd*18.0;
+  gl.uniform1f(u.uTime,simTime);
+  gl.uniform1f(u.uEvolve,+($('evolveRate')?.value??80)/100);
+  gl.uniform2f(u.uWindUV,advSpeed*Math.cos(windRad)/Math.max(100,scene.lx),advSpeed*Math.sin(windRad)/Math.max(100,scene.ly));
   gl.uniform1f(u.quality,low?1.7:qs.step);gl.uniform1f(u.slicePos,projectedX());
   gl.uniform1i(u.gridOn,$('grid').checked);gl.uniform1i(u.shadow,$('shadow').checked);
   gl.uniform1i(u.heat,$('heat').checked);gl.uniform1i(u.cut,cut);
@@ -475,7 +489,7 @@ function bar(id){
   elm.style.setProperty('--progress',100*(n-elm.min)/(elm.max-elm.min)+'%');
   const out=$(id+'Out');if(!out)return;
   if(id==='pos')out.textContent=((n+.5)*dx/1000).toFixed(3)+' km';
-  else if(id==='gain'||id==='vscale')out.textContent=(n/100).toFixed(2)+' ×';
+  else if(id==='gain'||id==='vscale'||id==='windMul'||id==='evolveRate')out.textContent=(n/100).toFixed(2)+' ×';
   else if(id==='qual')out.textContent=n===1?'流畅':n===3?'精细':'标准';
   else if(id==='amtSlider')out.textContent=(n/100).toFixed(2);
   else out.textContent=n+'°';
@@ -607,20 +621,64 @@ function currentViewPayload(){
   };
 }
 
+function updateAnimUI(){
+  if($('animBtn')){
+    $('animBtn').setAttribute('aria-pressed',animOn);
+    const sp=$('animBtn').querySelector('span');if(sp)sp.textContent=animOn?'暂停':'动态';
+  }
+  if($('animToggleBtn'))$('animToggleBtn').textContent=animOn?'⏸ 暂停动态':'▶ 播放动态';
+  if($('animClock'))$('animClock').textContent='t = '+simTime.toFixed(1)+' s';
+}
+function animLoop(now){
+  if(!animOn){animRAF=0;return;}
+  if(!document.hidden && ready){
+    const dt=lastAnimMs?Math.min(.1,(now-lastAnimMs)/1000):0;
+    simTime+=dt;
+    if($('animClock'))$('animClock').textContent='t = '+simTime.toFixed(1)+' s';
+    draw(false);
+  }
+  lastAnimMs=now;
+  animRAF=requestAnimationFrame(animLoop);
+}
+function setAnim(on){
+  animOn=!!on;
+  updateAnimUI();
+  if(animOn){
+    lastAnimMs=performance.now();
+    if(!animRAF)animRAF=requestAnimationFrame(animLoop);
+  }else if(animRAF){
+    cancelAnimationFrame(animRAF);animRAF=0;
+    requestDraw(false);
+  }
+}
+function resetAnimTime(){
+  simTime=0;
+  updateAnimUI();
+  requestDraw(false);
+}
+
 function installUI(){
   updateMetaUI();
-  for(const id of ['pos','elev','az','gain','vscale','qual','amtSlider']){
+  if($('windDir')&&typeof scene.cfg?.wind_deg==='number'){
+    const wd=String(Math.round(((scene.cfg.wind_deg%360)+360)%360));
+    $('windDir').value=wd;$('windDir').defaultValue=wd;
+  }
+  for(const id of ['pos','elev','az','gain','vscale','qual','amtSlider','windMul','windDir','evolveRate']){
     if(!$(id))continue;
     bar(id);
     $(id).oninput=()=>{
       bar(id);
       if(id==='pos'){plot();if(cut){camera.t[0]=projectedX();requestDraw(true);}return;}
-      if(id==='vscale'||id==='qual'){requestDraw(true);return;}
+      if(id==='vscale'||id==='qual'||id==='windMul'||id==='windDir'||id==='evolveRate'){requestDraw(true);return;}
       if(id==='amtSlider')return;
       if(id==='gain')plot();
       clearTimeout(sliderTimer);sliderTimer=setTimeout(requestLight,90);
     };
   }
+  if($('animBtn'))$('animBtn').onclick=()=>setAnim(!animOn);
+  if($('animToggleBtn'))$('animToggleBtn').onclick=()=>setAnim(!animOn);
+  if($('animResetBtn'))$('animResetBtn').onclick=()=>resetAnimTime();
+  updateAnimUI();
   $('plot').onpointermove=e=>{
     if(!field)return;
     const r=$('plot').getBoundingClientRect(),c=$('profile').getBoundingClientRect();
@@ -647,11 +705,13 @@ function installUI(){
     $(btn).onclick=()=>fold(id,btn,!$(id).classList.contains('closed'));
   }
   $('reset').onclick=()=>{
-    for(const id of ['elev','az','gain','pos','vscale','qual']){if($(id)){$(id).value=$(id).defaultValue;bar(id);}}
+    setAnim(false);simTime=0;
+    for(const id of ['elev','az','gain','pos','vscale','qual','windMul','windDir','evolveRate']){if($(id)){$(id).value=$(id).defaultValue;bar(id);}}
     for(const id of ['shadow','grid','heat','detail'])$(id).checked=$(id).defaultChecked;
     if($('groundToggle'))$('groundToggle').checked=hasGround;
     if(compareOn)$('compareBtn').click();
     if(main.classList.contains('hideControls'))$('viewToggle').click();
+    updateAnimUI();
     toggleCut(false);detailState();preset('oblique');plot();requestLight();
   };
   $('full').onclick=async()=>{
@@ -680,6 +740,7 @@ function installUI(){
   window.addEventListener('keydown',e=>{
     if(e.metaKey||e.ctrlKey||e.altKey)return;
     if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName))return;
+    if(e.code==='Space'){e.preventDefault();setAnim(!animOn);return;}
     const id={r:'reset',h:'viewToggle',f:'full'}[e.key.toLowerCase()];if(id)$(id).click();
   });
   setupCompareBar();

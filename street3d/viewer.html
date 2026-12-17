@@ -181,6 +181,7 @@ aside#studioPanel.closed #studioBody{display:none}
   <div class="buttons">
     <button id="uploadBtn" class="ghost" title="上传遥感底图（也可直接拖拽图片到画布）"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m14-7-5-5-5 5m5-5v12"/></svg><span>底图</span></button>
     <input id="groundFile" type="file" accept="image/*" hidden>
+    <button id="animBtn" class="ghost" aria-pressed="false" title="开启/暂停随风平流与云雾生消动态演化 (空格键)"><svg viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20" fill="currentColor" stroke="none"/></svg><span>动态</span></button>
     <button id="compareBtn" class="ghost" aria-pressed="false" title="开启原图/合成左右卷帘对比"><svg viewBox="0 0 24 24"><path d="M12 3v18M4 7h4v10H4zm12 0h4v10h-4z"/></svg><span>对比</span></button>
     <button id="batchBtn" class="ghost" hidden title="打开工业批量数据集生产面板"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>工业批量</span></button>
     <button id="ultraBtn" class="ghost" hidden title="离线无损 float32 多阶散射高保真合成"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8l-6.2 4.5 2.4-7.4L2 9.4h7.6z"/></svg><span>离线超清</span></button>
@@ -266,6 +267,15 @@ aside#studioPanel.closed #studioBody{display:none}
       <label class="control"><span class="hflex">消光倍率 <output id="gainOut"></output></span><input id="gain" type="range" min="0" max="230" value="100"></label>
       <label class="control"><span class="hflex">垂直比例 <output id="vscaleOut"></output></span><input id="vscale" type="range" min="100" max="500" step="25" value="100"></label>
       <label class="control"><span class="hflex">渲染精度 <output id="qualOut">标准</output></span><input id="qual" type="range" min="1" max="3" step="1" value="2"></label>
+      <hr>
+      <div class="hflex"><span class="eyebrow" style="margin:0">动态风场与生消</span><span class="mini mono" id="animClock">t = 0.0 s</span></div>
+      <div class="btn-row" style="margin-top:6px">
+        <button id="animToggleBtn" class="btn-primary">▶ 播放动态</button>
+        <button id="animResetBtn" title="重置演化时刻至 t = 0">重置时刻</button>
+      </div>
+      <label class="control"><span class="hflex">风速倍速 <output id="windMulOut">1.20 ×</output></span><input id="windMul" type="range" min="0" max="400" step="10" value="120"></label>
+      <label class="control"><span class="hflex">风向角度 <output id="windDirOut">35°</output></span><input id="windDir" type="range" min="0" max="360" step="5" value="35"></label>
+      <label class="control"><span class="hflex">生消速率 <output id="evolveRateOut">0.75 ×</output></span><input id="evolveRate" type="range" min="0" max="200" step="5" value="75"></label>
       <hr>
       <label class="toggle">地表云影<input type="checkbox" id="shadow" checked></label>
       <label class="toggle" title="仅当加载遥感底图时可用">遥感底图<input type="checkbox" id="groundToggle" disabled></label>
