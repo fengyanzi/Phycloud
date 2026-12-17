@@ -3,6 +3,7 @@ precision highp float;
 precision highp sampler3D;
 precision highp sampler2D;
 uniform sampler3D uField;
+uniform sampler3D uThinField;
 uniform sampler3D uLit;
 uniform sampler3D uDetail;
 uniform bool detail;
@@ -11,10 +12,10 @@ uniform sampler2D uWaves;
 uniform sampler2D uGround;
 uniform vec2 res;
 uniform vec3 eye,forwardDir,rightDir,upDir,sun;
-uniform vec3 uLow,uHigh,uTint;
+uniform vec3 uLow,uHigh,uTint,uThinTint;
 uniform float uPadKm,uVertScale;
-uniform float gain,ortho,quality,slicePos,scale;
-uniform bool shadow,gridOn,heat,cut,useGround,isFog;
+uniform float gain,ortho,quality,slicePos,scale,scaleThin,compareSplit;
+uniform bool shadow,gridOn,heat,cut,useGround,isFog,hasThinChannel;
 out vec4 color;
 float sat(float x){return clamp(x,0.,1.);}
 float seed(vec2 p){return fract(52.982*fract(dot(p,vec2(.06711056,.00583715))));}
@@ -34,10 +35,10 @@ vec3 sky(vec3 ray){
  col=mix(col,vec3(.036,.19,.494),smoothstep(.2,1.,y));
  return col+vec3(1.,.83,.59)*(.25*pow(cosSun,11.)+.48*pow(cosSun,135.)+2.*pow(cosSun,3700.));
 }
-vec3 sea(vec3 p,vec3 ray,float dist,vec3 low,vec3 high,vec3 size){
+vec3 sea(vec3 p,vec3 ray,float dist,vec3 low,vec3 high,vec3 size,bool useShadow){
  vec2 q=(p.xy+(low.z/uVertScale)*sun.xy/max(.08,sun.z)-low.xy+vec2(uPadKm))/(size.xy+vec2(2.*uPadKm));
  float direct=1.;
- if(shadow && all(greaterThan(q,vec2(0)))&&all(lessThan(q,vec2(1))))
+ if(useShadow && shadow && all(greaterThan(q,vec2(0)))&&all(lessThan(q,vec2(1))))
      direct=texture(uShade,q).r;
  if(useGround){
    vec2 guv=(p.xy-low.xy)/size.xy;
@@ -88,10 +89,18 @@ void main(){
  vec3 side=rightDir*screen.x+upDir*screen.y;
  vec3 origin=eye,ray=normalize(forwardDir+.397*side);
  if(ortho>0.) {origin+=side*ortho;ray=forwardDir;}
+ bool clearSide=(compareSplit>0. && (gl_FragCoord.x/res.x)<compareSplit);
  vec3 back=sky(ray);
  if(ray.z<-.00001){
    float tSea=min(150.,-origin.z/ray.z);
-   back=sea(origin+ray*tSea,ray,tSea,low,high,size);
+   back=sea(origin+ray*tSea,ray,tSea,low,high,size,!clearSide);
+ }
+ if(clearSide){
+   vec3 outC=max(vec3(0),back);
+   vec3 kc=max(vec3(0.),outC-.85);
+   outC=min(outC,vec3(.85))+.148*(1.-exp(-kc/.148));
+   color=vec4(pow(outC,vec3(1./2.2)),1.);
+   return;
  }
  vec3 lo=low,hi=high;
  if(cut){if(eye.x<slicePos) lo.x=slicePos; else hi.x=slicePos;}
@@ -118,19 +127,18 @@ void main(){
      vec3 pWorld=origin+pos*ray;
      vec3 q=(pWorld-low)/size;
      float rawSig=textureLod(uField,q,0.).x;
-     if(rawSig<.0006){
+     float rawThin=hasThinChannel?textureLod(uThinField,q,0.).x:0.;
+     if(rawSig<.0006 && rawThin<.0008){
        pos+=baseStep*2.25;
        continue;
      }
-     float stepLen=baseStep*mix(.85,1.,sat(rawSig*4.5));
+     float stepLen=baseStep*mix(.85,1.,sat(max(rawSig,rawThin)*4.5));
      float signal=rawSig;
      vec3 qSample=q;
      float edgeTone=1.;
      float microRelief=1.;
      float billowVal=.5;
      if(detail && !isFog && rawSig>.0008){
-       // 4-octave silky Gradient-Perlin / Worley micro-detail with decorrelated curl warp
-       // + directional sun-derivative cotton-bud relief.
        float rimW=exp(-rawSig*3.15);
        vec3 wp=q*physSize;
        vec4 d1=textureLod(uDetail,wp*.62,0.);
@@ -147,67 +155,84 @@ void main(){
        float wisp=.30*d1.g+.30*d2.g+.24*d3.g+.16*d4.g;
        billowVal=billow;
        float filament=smoothstep(.16,.82,.38*billow+.62*wisp);
-       // ~80 m buds (wp*2.05). Stronger on the flank than in the core, so the
-       // silhouette breaks up without turning the tower interior into foam.
        float bud=textureLod(uDetail,wp*2.05,0.).r;
        signal*=mix(.86+.30*bud, .10+1.42*pow(filament,1.12)*(.82+.36*bud), clamp(rimW*1.25,0.,1.));
-       // Directional derivative along sun vector for crisp cotton-turret micro-relief
        float bSun=textureLod(uDetail,(wp+sun*.055)*1.62,0.).r-d2.r;
        float bSunFine=textureLod(uDetail,(wp+sun*.024)*3.80,0.).r-d3.r;
        microRelief=clamp(1.-(.72*bSun+.34*bSunFine)*(1.-rimW),.74,1.26);
        edgeTone=mix(.90+.20*billow,.94+.14*(.45*billow+.55*wisp),rimW);
      }
-     float beta=scale*signal*signal*gain;
-     if(beta>0.000003){
+     float betaThick=scale*signal*signal*gain;
+     float betaThin=hasThinChannel?(scaleThin*rawThin*rawThin*gain):0.;
+     float betaTot=betaThick+betaThin;
+     if(betaTot>0.000003){
+       float physStep=stepLen*length(vec3(ray.xy,ray.z*invVert));
        vec2 light=textureLod(uLit,qSample,0.).rg;
        float skyVis=light.g;
-       // Keep optical depth physically invariant under vertical exaggeration.
-       float physStep=stepLen*length(vec3(ray.xy,ray.z*invVert));
-       // cloudsim_reference two-stream semi-transparency decoupled from 3D relief weight:
-       // - Thin/medium skirts stay genuinely two-stream translucent (visExt 0.18..0.48),
-       //   only deep updraft cores (beta > 0.018) ramp toward opaque cotton white (visExt -> 0.78).
-       // - 3D dome relief turns on smoothly for medium & thick puffs (reliefW), fading out in thin wisps.
-       float reliefW=1.-exp(-beta*125.);
-       float coreOpaque=smoothstep(.003,.032,beta);
-       float visExt=heat?1.:(isFog?.62:mix(.18,.78,coreOpaque));
-       float trans=exp(-beta*visExt*physStep*1000.);
-       // Unified 3D directional dome shading + up-sun turret screening (cloudsim_reference style)
-       float slopeMod=1.;
-       float screenShade=1.;
-       if(!isFog && !heat && reliefW>.08){
-         float gx=textureLod(uField,qSample+vec3(gradStep.x,0.,0.),0.).x
-                 -textureLod(uField,qSample-vec3(gradStep.x,0.,0.),0.).x;
-         float gy=textureLod(uField,qSample+vec3(0.,gradStep.y,0.),0.).x
-                 -textureLod(uField,qSample-vec3(0.,gradStep.y,0.),0.).x;
-         float gz=textureLod(uField,qSample+vec3(0.,0.,gradStep.z),0.).x
-                 -textureLod(uField,qSample-vec3(0.,0.,gradStep.z),0.).x;
-         vec3 nOut=normalize(vec3(-gx,-gy,-gz)+vec3(0.,0.,.0001));
-         float ndotl=dot(nOut,sun);
-         slopeMod=mix(1.,mix(.42,1.30,smoothstep(-.45,.65,ndotl)),.90*reliefW);
-         // Short-range up-sun turret screening: taller sunward domes softly shade leeward folds
-         float upSun1=textureLod(uField,qSample+sunQStep*.16,0.).x;
-         float upSun2=textureLod(uField,qSample+sunQStep*.36,0.).x;
-         float occ=max(0.,max(upSun1,upSun2)-rawSig);
-         screenShade=1.-.46*reliefW*(1.-exp(-occ*4.8));
-       }
-       // Volumetric cotton lighting calibrated to cloudsim_reference dynamic range:
-       // pure bright sunlit crowns (~0.94 sRGB) with sculpted neutral pearl-grey leeward folds
-       // (~0.62..0.76 sRGB), zero highlight blowout and zero heavy cyan/blue cast.
-       float ao=mix(.78,1.04,skyVis)*mix(.88,1.08,billowVal);
-       float litSun=isFog?light.r:mix(light.r,max(light.r,.70),.16*(1.-reliefW));
-       float litTerm=clamp(litSun*slopeMod*microRelief*screenShade*edgeTone*mix(1.,phase,.24), .22, 1.28);
-       float cloudAmb=isFog?.55:(.22+.12*skyVis)*ao;
-       float bodyLuma=(cloudAmb+.74*litTerm)*(.94+.10*sun.z);
-       // Subtle warm-crest vs pearl-fold chromatic micro-variation (exact cloudsim_reference formula)
-       float warmDelta=clamp(litTerm-.85,-.25,.25);
-       vec3 microTint=vec3(1.+.045*warmDelta, 1.+.012*warmDelta, 1.-.045*warmDelta);
        vec3 sunTone=mix(vec3(1.08,.82,.60),vec3(1.01,.995,.975),smoothstep(.14,.68,sun.z));
-       float surround=mix(.76,1.04,smoothstep(0.,.92,q.z));
-       vec3 source=(bodyLuma*surround*sunTone*microTint)*uTint;
-       source=mix(source,vec3(.62,.76,.90),1.-exp(-pos*.009));
-       if(heat)source=palette(beta);
-       L+=T*(1.-trans)*source;
-       T*=trans;
+       float distFade=1.-exp(-pos*.009);
+
+       if(heat){
+         float transH=exp(-betaTot*physStep*1000.);
+         vec3 srcH=mix(palette(betaTot),vec3(.62,.76,.90),distFade);
+         L+=T*(1.-transH)*srcH;
+         T*=transH;
+       }else{
+         // Separate optical integration for thick convective cores vs silky thin haze/veils
+         float extThick=0.;
+         vec3 srcThick=vec3(0.);
+         if(betaThick>0.000003){
+           float reliefW=1.-exp(-betaThick*125.);
+           float coreOpaque=smoothstep(.003,.032,betaThick);
+           float visExt=isFog?.52:mix(.18,.78,coreOpaque);
+           extThick=betaThick*visExt;
+           float slopeMod=1.;
+           float screenShade=1.;
+           if(!isFog && reliefW>.08){
+             float gx=textureLod(uField,qSample+vec3(gradStep.x,0.,0.),0.).x
+                     -textureLod(uField,qSample-vec3(gradStep.x,0.,0.),0.).x;
+             float gy=textureLod(uField,qSample+vec3(0.,gradStep.y,0.),0.).x
+                     -textureLod(uField,qSample-vec3(0.,gradStep.y,0.),0.).x;
+             float gz=textureLod(uField,qSample+vec3(0.,0.,gradStep.z),0.).x
+                     -textureLod(uField,qSample-vec3(0.,0.,gradStep.z),0.).x;
+             vec3 nOut=normalize(vec3(-gx,-gy,-gz)+vec3(0.,0.,.0001));
+             float ndotl=dot(nOut,sun);
+             slopeMod=mix(1.,mix(.42,1.30,smoothstep(-.45,.65,ndotl)),.90*reliefW);
+             float upSun1=textureLod(uField,qSample+sunQStep*.16,0.).x;
+             float upSun2=textureLod(uField,qSample+sunQStep*.36,0.).x;
+             float occ=max(0.,max(upSun1,upSun2)-rawSig);
+             screenShade=1.-.46*reliefW*(1.-exp(-occ*4.8));
+           }
+           float ao=mix(.78,1.04,skyVis)*mix(.88,1.08,billowVal);
+           float litSun=isFog?light.r:mix(light.r,max(light.r,.70),.16*(1.-reliefW));
+           float litTerm=clamp(litSun*slopeMod*microRelief*screenShade*edgeTone*mix(1.,phase,.24), .22, 1.28);
+           float cloudAmb=isFog?.55:(.22+.12*skyVis)*ao;
+           float bodyLuma=(cloudAmb+.74*litTerm)*(.94+.10*sun.z);
+           float warmDelta=clamp(litTerm-.85,-.25,.25);
+           vec3 microTint=vec3(1.+.045*warmDelta, 1.+.012*warmDelta, 1.-.045*warmDelta);
+           float surround=mix(.76,1.04,smoothstep(0.,.92,q.z));
+           srcThick=(bodyLuma*surround*sunTone*microTint)*uTint;
+         }
+
+         float extThin=0.;
+         vec3 srcThin=vec3(0.);
+         if(betaThin>0.000003){
+           // Silky translucent haze/veil: forward-scattering airlight, zero gritty noise
+           extThin=betaThin*.30;
+           vec2 lightT=textureLod(uLit,q,0.).rg;
+           float thinLuma=(.44+.16*lightT.g+.38*mix(lightT.r,max(lightT.r,.72),.35)*mix(1.,phase,.18))*(.90+.12*sun.z);
+           srcThin=(thinLuma*sunTone)*uThinTint;
+         }
+
+         float extTot=extThick+extThin;
+         if(extTot>0.000001){
+           vec3 source=(extThick*srcThick+extThin*srcThin)/extTot;
+           source=mix(source,vec3(.62,.76,.90),distFade);
+           float trans=exp(-extTot*physStep*1000.);
+           L+=T*(1.-trans)*source;
+           T*=trans;
+         }
+       }
      }
      pos+=stepLen;
    }
@@ -218,9 +243,11 @@ void main(){
    vec3 q=(origin+hit*ray-low)/size;
    if(hit>0.&&q.y>0.&&q.y<1.&&q.z>0.&&q.z<1.){
      float sig=textureLod(uField,q,0.).r;
+     float sigT=hasThinChannel?textureLod(uThinField,q,0.).r:0.;
+     float bVal=(scale*sig*sig+(hasThinChannel?scaleThin*sigT*sigT:0.))*gain;
      float edge=min(min(q.z,1.-q.z)*size.z,min(q.y,1.-q.y)*size.y);
-     float mask=smoothstep(.00001,.002,scale*sig*sig*gain);
-     outRGB=mix(outRGB,mix(vec3(.04,.35,.43),palette(scale*sig*sig*gain),mask),.13+.74*mask);
+     float mask=smoothstep(.00001,.002,bVal);
+     outRGB=mix(outRGB,mix(vec3(.04,.35,.43),palette(bVal),mask),.13+.74*mask);
      outRGB=mix(outRGB,vec3(.48,1.,.93),1.-smoothstep(.002,.012,edge));
    }
  }

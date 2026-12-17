@@ -26,7 +26,15 @@ from cloudsim_v5.config import (
     profiles,
 )
 from cloudsim_v5.weather import Weather, volume
-from .ref_morph import REF_MORPH_KINDS, build_ref_3d_layer
+from .ref_morph import (
+    REF_MORPH_KINDS,
+    THIN_MIST_KINDS,
+    _convective_or_stratus_2d,
+    apply_mixed_outflow_2d,
+    build_mixed_coupling_2d,
+    build_ref_3d_layer,
+    extrude_2d_to_3d_layer,
+)
 
 ROOT = Path(__file__).resolve().parent
 NX, NY, NZ = 768, 576, 64
@@ -257,7 +265,7 @@ def _domain_for_layers(layer_list, nz_default=40):
     if len(layer_list) == 1 and layer_list[0].kind in GROUND_FOG_KINDS:
         depth = max(depth, 180.0)
         return 0.0, depth, min(nz_default, 48)
-    nz_use = max(nz_default, 48) if (len(layer_list) > 1 and depth > 1000.0) else nz_default
+    nz_use = max(nz_default, 56) if (len(layer_list) > 1 and depth > 1000.0) else nz_default
     return float(low), float(depth), nz_use
 
 
@@ -689,23 +697,87 @@ def _generate_once(
     )
 
     combined = torch.zeros((nz_use, ny, nx), device=device)
+    combined_thin = torch.zeros((nz_use, ny, nx), device=device)
     primary_p = layer_list[0]
+    is_multi = len(layer_list) > 1
+
+    # Shared synoptic ascent & moisture coupling for mixed multi-layer scenes
+    coupling = (
+        build_mixed_coupling_2d(layer_list, (ny, nx), seed, device, wind_deg=cfg.wind_deg, ds=ds)
+        if is_multi
+        else {"biases": [None], "moist": None, "wind": None}
+    )
+
+    # Stage 1: For multi-layer scenes, generate 2D optical depths of ref_morph / thin-mist layers
+    # under shared synoptic coupling, apply downwind outflow bridging, then extrude to 3D.
+    ref_2d_items = []
+    ref_2d_by_idx = {}
     for idx, p in enumerate(layer_list):
-        if p.kind == "streets" and len(layer_list) == 1:
+        if p.kind == "streets" and not is_multi:
+            p_adj = replace(p, base=base, depth=depth, cell=386.0, aspect=1.22, lift=2.9, bias=-0.30 + bias_offset)
+        else:
+            p_adj = replace(p, bias=p.bias + bias_offset)
+        if idx == 0:
+            primary_p = p_adj
+
+        use_ref_coupled = (p_adj.kind in REF_MORPH_KINDS) or (is_multi and p_adj.kind in THIN_MIST_KINDS and p_adj.kind != "cirrostratus" and p_adj.kind != "ribbon")
+        if is_multi and use_ref_coupled:
+            tau_2d, cells_2d, tau_ref = _convective_or_stratus_2d(
+                p_adj.kind,
+                (ny, nx),
+                amount,
+                cfg.strength * p_adj.loading,
+                seed + 131 * idx,
+                device,
+                bias_offset=bias_offset,
+                shape_bias=coupling["biases"][idx],
+                wind_angle=coupling["wind"],
+            )
+            item = {
+                "idx": idx,
+                "p": p_adj,
+                "tau": tau_2d,
+                "cells": cells_2d,
+                "tau_ref": tau_ref,
+                "is_thin": p_adj.kind in THIN_MIST_KINDS,
+            }
+            ref_2d_items.append(item)
+            ref_2d_by_idx[idx] = item
+
+    if is_multi and len(ref_2d_items) >= 2:
+        apply_mixed_outflow_2d(ref_2d_items, coupling, ds=ds)
+
+    for idx, p in enumerate(layer_list):
+        if p.kind == "streets" and not is_multi:
             p = replace(p, base=base, depth=depth, cell=386.0, aspect=1.22, lift=2.9, bias=-0.30 + bias_offset)
         else:
             p = replace(p, bias=p.bias + bias_offset)
-        if idx == 0:
-            primary_p = p
 
-        if p.kind in REF_MORPH_KINDS:
+        is_thin_layer = p.kind in THIN_MIST_KINDS
+
+        if idx in ref_2d_by_idx:
+            item = ref_2d_by_idx[idx]
+            sculpted = extrude_2d_to_3d_layer(
+                p.kind,
+                item["tau"],
+                item["cells"],
+                item["tau_ref"],
+                nx=nx,
+                ny=ny,
+                nz=nz_use,
+                ds=ds,
+                depth=p.depth if is_multi else depth,
+                seed=seed + 131 * idx,
+                device=device,
+            )
+        elif p.kind in REF_MORPH_KINDS:
             sculpted = build_ref_3d_layer(
                 p.kind,
                 nx=nx,
                 ny=ny,
                 nz=nz_use,
                 ds=ds,
-                depth=p.depth if len(layer_list) > 1 else depth,
+                depth=p.depth if is_multi else depth,
                 amount=amount,
                 strength=cfg.strength * p.loading,
                 seed=seed + 131 * idx,
@@ -713,8 +785,6 @@ def _generate_once(
                 bias_offset=bias_offset,
             )
         else:
-            # Compute each layer on its native vertical slice count then sample onto the exact world grid
-            # (handles coarser 1.75*ds layers like cirrus/cirrostratus/anvil/haze cleanly without shape mismatch).
             raw_layer = torch.empty((nz_use, ny, nx), device=device)
             xg = torch.arange(nx, device=device, dtype=torch.float32) * ds
             for row in range(0, ny, 96):
@@ -740,7 +810,7 @@ def _generate_once(
                     ny=ny,
                     nz=nz_use,
                     ds=ds,
-                    depth=p.depth if len(layer_list) > 1 else depth,
+                    depth=p.depth if is_multi else depth,
                     seed=seed + 131 * idx,
                     device=device,
                     roll_shift_amp=roll_shift_amp if p.kind == "streets" else 0.0,
@@ -756,7 +826,7 @@ def _generate_once(
                     ny=ny,
                     nz=nz_use,
                     ds=ds,
-                    depth=p.depth if len(layer_list) > 1 else depth,
+                    depth=p.depth if is_multi else depth,
                     seed=seed + 131 * idx,
                     device=device,
                     kind=p.kind,
@@ -770,7 +840,7 @@ def _generate_once(
                     ny=ny,
                     nz=nz_use,
                     ds=ds,
-                    depth=p.depth if len(layer_list) > 1 else depth,
+                    depth=p.depth if is_multi else depth,
                     seed=seed + 131 * idx,
                     device=device,
                     is_ground=p.kind in GROUND_KINDS,
@@ -779,8 +849,10 @@ def _generate_once(
                     strength=cfg.strength,
                 )
 
-        if len(layer_list) == 1:
+        if not is_multi:
             combined = sculpted
+            if is_thin_layer:
+                combined_thin = sculpted
         else:
             z_world = base + (torch.arange(nz_use, device=device) + 0.5) * dz
             z_norm = (z_world - p.base) / p.depth
@@ -790,9 +862,19 @@ def _generate_once(
                 z0 = z_idx.floor().long()
                 z1 = (z0 + 1).clamp_max(nz_use - 1)
                 w1 = (z_idx - z0.float())[:, None, None]
-                combined[in_layer] += sculpted[z0] * (1.0 - w1) + sculpted[z1] * w1
+                placed = sculpted[z0] * (1.0 - w1) + sculpted[z1] * w1
+                # Preserve layer vertical optical depth when coarse dz undersamples a thin layer
+                src_tau = (sculpted.sum(dim=0) * (p.depth / nz_use)).mean()
+                dst_tau = (placed.sum(dim=0) * dz).mean()
+                if float(src_tau) > 1e-6 and float(dst_tau) > 1e-6:
+                    placed = placed * float(min(3.5, src_tau / dst_tau))
+                combined[in_layer] += placed
+                if is_thin_layer:
+                    combined_thin[in_layer] += placed
 
-    return combined.cpu().numpy(), cfg, primary_p, base, depth, nz_use, ds, layer_list
+    has_thin_mix = is_multi and float(combined_thin.max()) > 1e-5 and float((combined - combined_thin).max()) > 1e-5
+    beta_thin_np = combined_thin.cpu().numpy() if has_thin_mix else None
+    return combined.cpu().numpy(), cfg, primary_p, base, depth, nz_use, ds, layer_list, beta_thin_np
 
 
 @torch.no_grad()
@@ -819,7 +901,7 @@ def generate(
         lo, hi = -1.6, 1.6
         for _ in range(5):
             mid = 0.5 * (lo + hi)
-            beta_try, _, _, _, depth_try, nz_try, _, _ = _generate_once(
+            beta_try, _, _, _, depth_try, nz_try, _, _, _ = _generate_once(
                 seed,
                 device,
                 amount,
@@ -873,6 +955,7 @@ def describe(
     roll_shift_amp=0.0,
     intermittency=0.72,
     layer_list=None,
+    beta_thin=None,
 ):
     nz, ny, nx = beta.shape
     lx, ly, dz = nx * ds, ny * ds, depth / nz
@@ -922,6 +1005,9 @@ def describe(
         rollBias=float(roll_bias),
         rollShiftAmp=float(roll_shift_amp),
         intermittency=float(intermittency),
+        hasThinChannel=bool(beta_thin is not None and float(np.max(beta_thin)) > 1e-5),
+        scaleThin=float(max(0.012, float(np.max(beta_thin)) * 1.05)) if (beta_thin is not None and float(np.max(beta_thin)) > 1e-5) else 0.0,
+        thinTint=[0.90, 0.94, 0.99],
         cfg=asdict(cfg),
         profile=asdict(p),
     )
@@ -948,17 +1034,29 @@ def _encode_ground(image_path: Path | None, nx: int, ny: int) -> str:
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def pack(data, meta, dest, ground_image: Path | None = None):
+def encode_volume_buffers(data, meta, beta_thin=None, compresslevel: int = 6):
     quant = np.rint(np.sqrt(np.clip(data / meta["scale"], 0, 1)) * 255).astype(np.uint8)
     meta["tauMae"] = float(
         np.abs((quant.astype(np.float32) ** 2 * (meta["scale"] / 65025) - data).sum(0) * meta["dz"]).mean()
     )
-    payload = base64.b64encode(gzip.compress(quant.tobytes(), compresslevel=7, mtime=0)).decode()
+    field_gz = gzip.compress(quant.tobytes(), compresslevel=compresslevel, mtime=0)
+    thin_gz = b""
+    if beta_thin is not None and meta.get("hasThinChannel") and meta.get("scaleThin", 0.0) > 0:
+        q_thin = np.rint(np.sqrt(np.clip(beta_thin / meta["scaleThin"], 0, 1)) * 255).astype(np.uint8)
+        thin_gz = gzip.compress(q_thin.tobytes(), compresslevel=compresslevel, mtime=0)
+    return field_gz, thin_gz
+
+
+def pack(data, meta, dest, ground_image: Path | None = None, beta_thin=None):
+    field_gz, thin_gz = encode_volume_buffers(data, meta, beta_thin=beta_thin, compresslevel=7)
+    payload = base64.b64encode(field_gz).decode()
+    thin_payload = base64.b64encode(thin_gz).decode() if thin_gz else ""
     ground_b64 = _encode_ground(ground_image, meta["nx"], meta["ny"])
     template = (ROOT / "viewer.html").read_text(encoding="utf-8")
     template = template.replace("__APP__", (ROOT / "app.js").read_text(encoding="utf-8"))
     template = template.replace("__FRAG__", (ROOT / "volume.glsl").read_text(encoding="utf-8"))
     template = template.replace("__GROUND_DATA__", ground_b64)
+    template = template.replace("__THIN_DATA__", thin_payload)
     dest.write_text(
         template.replace("__SCENE_JSON__", json.dumps(meta, ensure_ascii=False)).replace("__FIELD_DATA__", payload),
         encoding="utf-8",
@@ -983,17 +1081,22 @@ def main():
     parser.add_argument("--intermittency", type=float, default=0.72, help="along-wind cloud street break-up [0..1]")
     parser.add_argument("--target-fraction", type=float, default=None, help="match tau>0.5 coverage fraction")
     parser.add_argument("--ground-image", type=Path, default=None, help="optional RGB map embedded on ground plane")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto max)")
     parser.add_argument("--data-only", action="store_true")
     parser.add_argument("--from-npz", type=Path)
     args = parser.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
-    torch.set_num_threads(min(6, torch.get_num_threads()))
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
+    beta_thin = None
     if args.from_npz:
         with np.load(args.from_npz, allow_pickle=False) as d:
             data, meta = d["beta"], json.loads(str(d["metadata"]))
+            if "beta_thin" in d:
+                beta_thin = d["beta_thin"]
     else:
         roll_amp = (0.0 if args.no_roll else 1.0) if args.roll_amp is None else args.roll_amp
-        data, cfg, p, base, depth, nz_use, ds_use, layer_list = generate(
+        data, cfg, p, base, depth, nz_use, ds_use, layer_list, beta_thin = generate(
             args.seed,
             args.device,
             args.amount,
@@ -1023,11 +1126,15 @@ def main():
             roll_shift_amp=args.roll_shift,
             intermittency=args.intermittency,
             layer_list=layer_list,
+            beta_thin=beta_thin,
         )
-        np.savez_compressed(args.out / "streets.npz", beta=data, metadata=json.dumps(meta, ensure_ascii=False))
+        save_kwargs = {"beta": data, "metadata": json.dumps(meta, ensure_ascii=False)}
+        if beta_thin is not None:
+            save_kwargs["beta_thin"] = beta_thin
+        np.savez_compressed(args.out / "streets.npz", **save_kwargs)
     if not args.data_only:
         html_name = "CloudStreets_3D.html" if meta.get("cloudType", "streets") == "streets" else f"PhyCloud3D_{meta['cloudType'].replace('+', '_')}.html"
-        pack(data, meta, args.out / html_name, ground_image=args.ground_image)
+        pack(data, meta, args.out / html_name, ground_image=args.ground_image, beta_thin=beta_thin)
     print(json.dumps(meta, indent=2, ensure_ascii=False))
 
 

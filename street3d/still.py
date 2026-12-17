@@ -39,6 +39,27 @@ SUN_RGB = (1.00, 0.96, 0.90)
 GROUND_RGB = (0.012, 0.045, 0.055)
 
 
+def load_ground_tensor(path: Path | None, lx_m: float, ly_m: float, device: str) -> torch.Tensor | None:
+    if path is None:
+        return None
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        w, h = im.size
+        target_ar = lx_m / max(1e-6, ly_m)
+        if w / h > target_ar:
+            nw = int(round(h * target_ar))
+            left = (w - nw) // 2
+            im = im.crop((left, 0, left + nw, h))
+        else:
+            nh = int(round(w / target_ar))
+            top = (h - nh) // 2
+            im = im.crop((0, top, w, top + nh))
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+    # sRGB to linear, flip vertically so +y is north (matching volume.glsl guv.y)
+    lin = np.power(np.clip(arr, 0.0, 1.0), 2.2)[::-1].copy()
+    return torch.from_numpy(lin).permute(2, 0, 1).unsqueeze(0).to(device)
+
+
 def load_volume(path: Path, device: str):
     with np.load(path, allow_pickle=False) as archive:
         beta = torch.from_numpy(np.asarray(archive["beta"], dtype=np.float32))
@@ -170,17 +191,26 @@ def _hg(cos_theta: torch.Tensor, g: float) -> torch.Tensor:
 
 
 def _source(tau_sun: torch.Tensor, tau_up: torch.Tensor, cos_theta: torch.Tensor, n_orders: int = 3) -> torch.Tensor:
-    """In-scattered relative radiance for one unit of scattering optical depth."""
+    """In-scattered relative radiance for one unit of scattering optical depth.
+
+    Combines multi-order Henyey-Greenstein direct lobes with an energy-calibrated
+    isotropic multiple-scattering diffuse reflectance term so optically thick
+    sunlit cloud crowns reach neutral cotton-white (~0.90 sRGB) in nadir & oblique views.
+    """
     sun = tau_sun.new_tensor(SUN_RGB) * SUN_E
     sky = tau_up.new_tensor(SKY_RGB) * (0.45 * SUN_E)
     acc = torch.zeros(tau_sun.shape[0], 3, device=tau_sun.device, dtype=tau_sun.dtype)
-    for scale, asymmetry, weight in ORDERS[:n_orders]:
-        phase = _hg(cos_theta, asymmetry) / (4.0 * np.pi)
+    for idx, (scale, asymmetry, weight) in enumerate(ORDERS[:n_orders]):
+        # Blend directional HG lobe with isotropic multiple-scattering floor on higher orders
+        hg_p = _hg(cos_theta, asymmetry) / (4.0 * np.pi)
+        iso_p = 1.0 / (4.0 * np.pi)
+        phase = hg_p if idx == 0 else (0.45 * hg_p + 0.55 * iso_p)
+        # Multiple-scattering amplification preserves bright sunlit cloud tops (single-scatter albedo ~0.99)
+        ms_gain = 1.0 if idx == 0 else (3.6 if idx == 1 else 4.8)
         sun_t = torch.exp(-tau_sun * scale)
         sky_t = torch.exp(-tau_up * scale)
-        # Isotropic sky (phase 1/4π) plus the sun's lobe. weight is the energy share.
-        acc = acc + weight * (
-            sun[None, :] * (phase * sun_t)[:, None] + sky[None, :] * (sky_t / (4.0 * np.pi))[:, None]
+        acc = acc + weight * ms_gain * (
+            sun[None, :] * (phase * sun_t)[:, None] + sky[None, :] * (sky_t * iso_p)[:, None]
         )
     return acc
 
@@ -216,7 +246,7 @@ def _aabb_hits(origin, direction, low, high):
     return entry, exit_
 
 
-def render(beta, meta, view, *, step_m: float | None = None, batch: int = 2048, n_orders: int = 3):
+def render(beta, meta, view, *, step_m: float | None = None, batch: int = 2048, n_orders: int = 3, ground_image: Path | None = None):
     device = beta.device
     dx = float(meta["dx"])
     dz = float(meta["dz"])
@@ -280,6 +310,7 @@ def render(beta, meta, view, *, step_m: float | None = None, batch: int = 2048, 
     step_km = (step / 1000.0) / phys_per_km.clamp_min(1e-8)
 
     column = column.clamp_min(0.0)
+    ground_tex = load_ground_tensor(ground_image, lx_m, ly_m, str(device))
     for start in range(0, flat_o.shape[0], batch):
         stop = min(flat_o.shape[0], start + batch)
         idx = torch.arange(start, stop, device=device)
@@ -330,7 +361,7 @@ def render(beta, meta, view, *, step_m: float | None = None, batch: int = 2048, 
         # Ground plane at z = 0 in the display frame (sea level).
         goes_down = d[:, 2] < -1e-5
         t_ground = torch.where(goes_down, -o[:, 2] / d[:, 2].clamp(max=-1e-5), t1 + 1.0)
-        on_ground = goes_down & (t_ground > t0)
+        on_ground = goes_down & ((~vol) | (t_ground > t0))
         if bool(on_ground.any()):
             gpos = o + d * t_ground[:, None]
             gx = (gpos[:, 0] * 1000.0 + lx_m * 0.5) / lx_m * 2.0 - 1.0
@@ -339,8 +370,30 @@ def render(beta, meta, view, *, step_m: float | None = None, batch: int = 2048, 
             tau_g = F.grid_sample(
                 column[None, None], ggrid, mode="bilinear", padding_mode="zeros", align_corners=False
             )[0, 0, 0]
-            direct = torch.exp(-tau_g.clamp_min(0.0)) * torch.clamp(sun[2], min=0.0)
-            ground = field.new_tensor(GROUND_RGB) * (direct[:, None] * SUN_E / np.pi + 0.35)
+            # Slanted shadow offset from cloud base to ground
+            sh_x = gpos[:, 0] + (base_m / 1000.0) * sun[0] / torch.clamp(sun[2], min=0.08)
+            sh_y = gpos[:, 1] + (base_m / 1000.0) * sun[1] / torch.clamp(sun[2], min=0.08)
+            sgx = (sh_x * 1000.0 + lx_m * 0.5) / lx_m * 2.0 - 1.0
+            sgy = (sh_y * 1000.0 + ly_m * 0.5) / ly_m * 2.0 - 1.0
+            sgrid = torch.stack((sgx, sgy), dim=-1)[None, None]
+            tau_s = F.grid_sample(
+                column[None, None], sgrid, mode="bilinear", padding_mode="zeros", align_corners=False
+            )[0, 0, 0].clamp_min(0.0)
+            direct_t = 0.78 * torch.exp(-0.42 * tau_s) + 0.22 * torch.exp(-0.16 * tau_s)
+            if ground_tex is not None:
+                in_dom = (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
+                sampled_g = F.grid_sample(
+                    ground_tex, ggrid, mode="bilinear", padding_mode="border", align_corners=False
+                )[0, :, 0, :].transpose(0, 1)
+                sky_irr = field.new_tensor((0.88, 0.96, 1.08))
+                sun_irr = (1.0 - 0.18 * sky_irr) / 0.82
+                irr = 0.18 * sky_irr[None, :] + 0.82 * sun_irr[None, :] * direct_t[:, None]
+                lit_map = sampled_g * irr * (0.84 + 0.24 * torch.clamp(sun[2], min=0.0))
+                sea_fallback = field.new_tensor(GROUND_RGB) * (direct_t[:, None] * torch.clamp(sun[2], min=0.0) * SUN_E / np.pi + 0.35)
+                ground = torch.where(in_dom[:, None], lit_map, sea_fallback)
+            else:
+                direct = torch.exp(-tau_g.clamp_min(0.0)) * torch.clamp(sun[2], min=0.0)
+                ground = field.new_tensor(GROUND_RGB) * (direct[:, None] * SUN_E / np.pi + 0.35)
             radiance = torch.where(on_ground[:, None], radiance + transmittance[:, None] * ground, radiance)
             transmittance = torch.where(on_ground, torch.zeros_like(transmittance), transmittance)
         # Rays that leave upward still see the sky.
@@ -371,6 +424,9 @@ def main():
     parser.add_argument("--vert-scale", type=float, default=1.0)
     parser.add_argument("--gain", type=float, default=None)
     parser.add_argument("--step-m", type=float, default=0.0, help="physical step; default 0.45 of the smaller cell")
+    parser.add_argument("--ground-image", type=Path, default=None, help="optional RGB map projected onto ground plane")
+    parser.add_argument("--orders", type=int, default=3, choices=(1, 2, 3), help="multiple-scattering orders")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto max)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     beta, meta = load_volume(args.volume, args.device)
@@ -388,7 +444,9 @@ def main():
         view = preset_view(meta, args.preset, width, height, args.vert_scale)
         if args.gain is not None:
             view["gain"] = args.gain
-    linear = render(beta, meta, view, step_m=args.step_m or None)
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
+    linear = render(beta, meta, view, step_m=args.step_m or None, n_orders=args.orders, ground_image=args.ground_image)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(display_srgb(linear), mode="RGB").save(args.out)
     sidecar = {

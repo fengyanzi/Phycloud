@@ -2,100 +2,385 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>PhyCloud 3D</title>
+<title>PhyCloud 3D Studio</title>
 <style>
-*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;color:#102c41;background:#1c435b}
-:root{--ink:#13344d;--cool:#b5dfef;--aqua:#83e5d4;--glass:rgba(11,35,52,.87);--line:#ffffff26}
-button,input{font:inherit;cursor:pointer}button{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 12px;white-space:nowrap;border:0;border-radius:7px;color:inherit;background:transparent;transition:background .16s, color .16s;min-height:33px}
-button:hover{background:#1d617714}button:focus-visible,input:focus-visible{outline:2px solid #04bca8;outline-offset:3px}
-svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
-header{height:68px;padding:0 24px;position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;background:#f8fafb;box-shadow:0 2px 12px #12303b12;z-index:5}
-.brand,.hflex,.buttons,nav{display:flex;align-items:center}.brand{gap:12px}.brand svg{width:39px;height:39px}.brand b{font-size:18px;letter-spacing:1px}.brand small{display:block;font:600 10px/1.35 Arial;letter-spacing:2.1px;color:#507189}
-nav{background:#e6edf2;border-radius:10px;padding:4px;gap:2px}nav button{font-size:13px;min-height:32px;padding:0 16px;font-weight:550;color:#50687a}
-nav button[aria-pressed=true]{background:#fff;color:#0d4c5e;box-shadow:0 1px 4px #123d5330}.buttons{gap:5px}.buttons button{padding:0 9px}.buttons .save{background:var(--ink);color:white;padding:0 15px;margin-left:6px}.save:hover{background:#195069}
-main{position:relative;height:calc(100% - 68px);isolation:isolate;color:#f3fbff}
+*{box-sizing:border-box}
+:root{
+  --bg:#09111a;--bar:#0c1622ee;--panel:rgba(13,24,36,.86);--panel-strong:rgba(11,20,31,.94);
+  --border:rgba(148,205,238,.16);--border-hi:rgba(86,227,204,.45);
+  --ink:#e9f4fb;--muted:#8eb0c6;--dim:#5f7f96;
+  --aqua:#4ce0c7;--aqua-dim:rgba(76,224,199,.16);--blue:#58a6ff;--amber:#f6c25b;--danger:#f87171;
+  --radius:14px;--shadow:0 14px 40px rgba(3,10,18,.48);
+}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;font:13.5px/1.45 "Segoe UI","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+button,input,select{font:inherit}
+button,select{cursor:pointer}
+button{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:0 11px;white-space:nowrap;border:1px solid transparent;border-radius:8px;color:var(--ink);background:transparent;transition:background .15s,border-color .15s,color .15s,transform .08s;min-height:32px}
+button:hover{background:rgba(162,216,245,.10)}
+button:active{transform:translateY(1px)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--aqua);outline-offset:2px}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+
+/* Top Studio Header */
+header{height:58px;padding:0 16px;position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--bar);border-bottom:1px solid var(--border);backdrop-filter:blur(18px);z-index:10}
+.brand,.hflex,.buttons,nav{display:flex;align-items:center}
+.brand{gap:10px;min-width:0}
+.brand svg{width:34px;height:34px}
+.brand b{font-size:15.5px;letter-spacing:.4px;color:#f4fbff;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px}
+.brand small{display:block;font:600 9.5px/1.25 ui-monospace,Consolas,monospace;letter-spacing:1.6px;color:var(--aqua);opacity:.9}
+nav{background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:10px;padding:3px;gap:2px}
+nav button{font-size:12.5px;min-height:28px;padding:0 12px;font-weight:500;color:var(--muted);border-radius:7px}
+nav button:hover{color:var(--ink);background:rgba(255,255,255,.06)}
+nav button[aria-pressed=true]{background:var(--aqua-dim);color:var(--aqua);border-color:rgba(76,224,199,.32)}
+.buttons{gap:5px}
+.buttons .ghost{border:1px solid var(--border);background:rgba(255,255,255,.03);color:var(--ink);font-size:12.5px;padding:0 10px}
+.buttons .ghost:hover{border-color:rgba(148,205,238,.34);background:rgba(148,205,238,.10)}
+.buttons .ghost[aria-pressed=true]{background:var(--aqua-dim);color:var(--aqua);border-color:var(--border-hi)}
+.buttons .save{background:linear-gradient(135deg,#2dd4bf,#0ea5e9);color:#041720;font-weight:600;padding:0 13px;border:none}
+.buttons .save:hover{filter:brightness(1.08)}
+.buttons .iconBtn{width:32px;padding:0;border:1px solid var(--border);background:rgba(255,255,255,.03);color:var(--muted)}
+.buttons .iconBtn:hover{color:var(--ink);border-color:rgba(148,205,238,.34)}
+#viewToggle[aria-pressed=false]{background:var(--aqua-dim);color:var(--aqua);border-color:var(--border-hi)}
+
+/* Main Viewport */
+main{position:relative;height:calc(100% - 58px);isolation:isolate;color:var(--ink)}
 #sky{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
 #sky:active{cursor:grabbing}
-.glass{background:var(--glass);border:1px solid #d9f1ff35;backdrop-filter:blur(16px);box-shadow:0 12px 40px #0d2d421c;border-radius:15px}
-aside{position:absolute;right:20px;top:20px;width:258px;padding:17px 19px 15px;font-size:13px}
-h2,h3,p{margin:0}h2{font-size:15px;letter-spacing:.5px}h3{font-size:13px}.hflex{justify-content:space-between;gap:8px}hr{margin:14px 0;border:0;border-top:1px solid var(--line)}
-.mono,output{font:500 12px "Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums;letter-spacing:.1px}
-output{color:var(--aqua)}.eyebrow{color:#a1c3d8;font-size:11px;letter-spacing:1.6px;margin-bottom:8px}.control{display:block;margin-top:11px}
-input[type=range]{width:100%;margin:8px 0 2px;appearance:none;background:linear-gradient(to right,var(--aqua) var(--progress),#ffffff32 var(--progress));height:4px;border-radius:6px;vertical-align:middle;touch-action:none}
-input[type=range]::-webkit-slider-thumb{width:13px;height:13px;background:#f6ffff;border-radius:50%;box-shadow:0 0 0 1px #0c3c4b33;appearance:none}
-input[type=range]::-moz-range-thumb{width:13px;height:13px;background:white;border:none;border-radius:50%}
-.mini{color:#b8d2e2;font-size:11px}.stat{margin:6px 0;color:#c0d9e7;font-size:12px}.stat span:last-child{color:#f6fbff}
-.toggle{position:relative;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;margin:8px 0 0}
-.toggle input{appearance:none;width:29px;height:16px;margin:0;border-radius:20px;background:#628094;position:relative}
-.toggle input:checked{background:#5ed1be}.toggle input:before{position:absolute;content:"";background:white;width:12px;height:12px;top:2px;left:2px;border-radius:50%;transition:transform .17s}.toggle input:checked:before{transform:translateX(13px)}
-.glass button{color:#d4eaf4;font-size:12px;border:1px solid #ffffff42;min-height:27px;padding:0 10px}.glass button:hover{background:#ffffff21}.glass button[aria-pressed=true]{color:#0e3845;background:var(--aqua);border-color:transparent}
-#profile{position:absolute;bottom:22px;left:22px;padding:14px 17px;width:min(495px,calc(100% - 334px))}
-#plot{width:100%;height:90px;display:block;margin:8px 0 3px;cursor:crosshair;touch-action:none}
-#tip{position:absolute;background:#081d2eeb;font:12px Consolas,monospace;color:#fff;border-radius:5px;padding:6px 8px;pointer-events:none;white-space:nowrap}
-#info{position:absolute;bottom:22px;right:22px;color:white;text-shadow:0 1px 4px #041d32,0 0 14px #052038c7;text-align:right;pointer-events:none;font-size:12px}
-#info div{margin-bottom:4px}.tag{position:absolute;left:22px;top:20px;display:flex;align-items:center;gap:10px;padding:7px 13px;border-radius:7px;background:#082f46a8;font-size:12px;backdrop-filter:blur(8px)}
-.dot{width:6px;height:6px;border-radius:50%;background:var(--aqua)}.sep{background:#ffffff4a;width:1px;height:12px}
-#loading{position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:#13324b;z-index:8;font-size:15px;color:white;padding:24px}
-#loading b{font-size:24px;letter-spacing:3px;margin:0 0 12px}
-#notice{position:absolute;top:18px;left:50%;transform:translateX(-50%);padding:9px 14px;font-size:13px;max-width:90%;z-index:6}
+main.dragover::after{content:"松开以加载遥感底图";position:absolute;inset:14px;border:2px dashed var(--aqua);border-radius:18px;background:rgba(9,24,36,.72);display:grid;place-content:center;font-size:18px;font-weight:600;color:var(--aqua);z-index:20;pointer-events:none;backdrop-filter:blur(6px)}
+
+/* Glass Cards */
+.glass{background:var(--panel);border:1px solid var(--border);backdrop-filter:blur(18px);box-shadow:var(--shadow);border-radius:var(--radius)}
+h2,h3,p{margin:0}
+h2{font-size:13.5px;font-weight:600;letter-spacing:.3px;color:#f1f9ff}
+h3{font-size:12.5px;font-weight:600;color:#e6f4fc}
+.hflex{justify-content:space-between;gap:8px}
+hr{margin:12px 0;border:0;border-top:1px solid var(--border)}
+.mono,output{font:500 11.5px "Cascadia Mono","JetBrains Mono",Consolas,monospace;font-variant-numeric:tabular-nums}
+output{color:var(--aqua)}
+.eyebrow{color:var(--muted);font-size:10.5px;font-weight:600;letter-spacing:1.4px;text-transform:uppercase;margin-bottom:7px}
+.control{display:block;margin-top:9px;font-size:12.5px;color:#cfe4f2}
+.control .hflex{margin-bottom:2px}
+.mini{color:var(--muted);font-size:11px}
+
+/* Form Controls */
+input[type=range]{width:100%;margin:6px 0 2px;appearance:none;background:linear-gradient(to right,var(--aqua) var(--progress,0%),rgba(255,255,255,.16) var(--progress,0%));height:4px;border-radius:6px;vertical-align:middle;touch-action:none}
+input[type=range]::-webkit-slider-thumb{width:13px;height:13px;background:#f4ffff;border-radius:50%;box-shadow:0 0 0 2px rgba(9,24,36,.7);appearance:none}
+input[type=range]::-moz-range-thumb{width:13px;height:13px;background:#f4ffff;border:none;border-radius:50%}
+select,input[type=text],input[type=number]{width:100%;background:rgba(7,16,26,.78);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font-size:12.5px;outline:none}
+select:hover,input[type=text]:hover,input[type=number]:hover{border-color:rgba(148,205,238,.32)}
+select option,select optgroup{background:#0f1c2a;color:var(--ink)}
+
+.toggle{position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;margin:7px 0 0;font-size:12.5px;color:#d6e9f5}
+.toggle input{appearance:none;width:30px;height:16px;margin:0;border-radius:20px;background:#324a5e;position:relative;flex-shrink:0;transition:background .16s}
+.toggle input:checked{background:var(--aqua)}
+.toggle input:before{position:absolute;content:"";background:#fff;width:12px;height:12px;top:2px;left:2px;border-radius:50%;transition:transform .16s}
+.toggle input:checked:before{transform:translateX(14px)}
+
+.glass button{color:#d7edf8;font-size:12px;border:1px solid var(--border);min-height:28px;padding:0 10px;background:rgba(255,255,255,.03)}
+.glass button:hover{background:rgba(255,255,255,.09);border-color:rgba(148,205,238,.32)}
+.glass button[aria-pressed=true]{color:#06232c;background:var(--aqua);border-color:transparent;font-weight:600}
+.btn-primary{background:linear-gradient(135deg,#2dd4bf,#0ea5e9)!important;color:#041822!important;border:none!important;font-weight:600}
+.btn-primary:hover{filter:brightness(1.08)}
+.btn-row{display:flex;gap:6px;margin-top:8px}
+.btn-row>button{flex:1}
+
+/* Right Inspector Panel */
+aside#panel{position:absolute;right:16px;top:16px;width:264px;padding:14px 16px;font-size:12.5px;max-height:calc(100% - 32px);overflow:auto;scrollbar-width:thin;z-index:4}
+aside.closed{width:142px;padding:10px 13px}
+aside.closed #params{display:none}
+.stat{margin:5px 0;color:var(--muted);font-size:11.5px}
+.stat span:last-child{color:#f1f9ff}
+
+/* Left Studio Generator Drawer */
+aside#studioPanel{position:absolute;left:16px;top:56px;width:292px;padding:14px 16px;font-size:12.5px;max-height:calc(100% - 196px);overflow:auto;scrollbar-width:thin;z-index:5}
+aside#studioPanel.closed{width:154px;padding:10px 13px}
+aside#studioPanel.closed #studioBody{display:none}
+.hw-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;background:rgba(88,166,255,.12);border:1px solid rgba(88,166,255,.26);color:#9ccbff;font-size:11px;margin-bottom:8px;width:100%}
+.hw-dot{width:6px;height:6px;border-radius:50%;background:#4ade80;flex-shrink:0}
+.seed-row{display:flex;gap:6px;align-items:center;margin-top:4px}
+.seed-row input{flex:1;min-width:0}
+.seed-row button{padding:0 10px;min-height:31px}
+.tier-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:6px}
+.tier-btn{flex-direction:column;align-items:flex-start!important;padding:6px 8px!important;min-height:auto!important;gap:1px!important;text-align:left}
+.tier-btn b{font-size:11.5px;font-weight:600}
+.tier-btn small{font-size:10px;opacity:.75;font-family:Consolas,monospace}
+.tier-btn.active{background:var(--aqua-dim)!important;border-color:var(--border-hi)!important;color:var(--aqua)!important}
+.filmstrip{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
+.seed-card{position:relative;border-radius:8px;overflow:hidden;border:1px solid var(--border);background:#08121c;cursor:pointer;aspect-ratio:4/3;transition:border-color .15s,transform .12s}
+.seed-card:hover{border-color:var(--aqua);transform:translateY(-1px)}
+.seed-card.active{border-color:var(--aqua);box-shadow:0 0 0 1px var(--aqua)}
+.seed-card img{width:100%;height:100%;object-fit:cover;display:block}
+.seed-card span{position:absolute;left:0;right:0;bottom:0;padding:2px 4px;background:linear-gradient(transparent,rgba(4,10,18,.9));font:10px Consolas,monospace;color:#dff6ff;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Floating Status Tag */
+.tag{position:absolute;left:16px;top:16px;display:flex;align-items:center;gap:9px;padding:6px 12px;border-radius:9px;background:rgba(10,20,31,.78);border:1px solid var(--border);font-size:11.5px;backdrop-filter:blur(12px);z-index:4}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--aqua);box-shadow:0 0 8px var(--aqua)}
+.sep{background:var(--border);width:1px;height:12px}
+.badge-thin{padding:1px 6px;border-radius:4px;background:rgba(76,224,199,.15);color:var(--aqua);font-size:10.5px;font-weight:600}
+
+/* Cross Section Dock */
+#profile{position:absolute;bottom:16px;left:16px;padding:12px 15px;width:min(470px,calc(100% - 316px));z-index:4}
+#profile.closed{width:214px}
+#profile.closed #profileBody{display:none}
+#plot{width:100%;height:84px;display:block;margin:6px 0 3px;cursor:crosshair;touch-action:none}
+#tip{position:absolute;background:#071726f2;border:1px solid var(--border);font:11.5px Consolas,monospace;color:#fff;border-radius:6px;padding:5px 8px;pointer-events:none;white-space:nowrap}
+#plotLabel{font-size:11px;color:var(--aqua)}
+#fold,#pfold,#sfold{padding:0;min-width:24px;min-height:24px;border:none}
+
+/* Camera Info */
+#info{position:absolute;bottom:16px;right:16px;color:#e6f4fc;text-shadow:0 1px 4px #020c16,0 0 12px rgba(2,12,22,.9);text-align:right;pointer-events:none;font-size:11.5px;z-index:3}
+#info div{margin-bottom:3px}
+
+/* Before/After Compare Divider */
+#compareBar{position:absolute;top:0;bottom:0;left:50%;width:2px;background:var(--aqua);box-shadow:0 0 12px rgba(76,224,199,.7);z-index:6;cursor:ew-resize;touch-action:none}
+#compareHandle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:34px;height:34px;border-radius:50%;background:#0a1926;border:2px solid var(--aqua);color:var(--aqua);display:grid;place-items:center;font-size:12px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+.compare-lbl{position:absolute;top:14px;padding:3px 8px;border-radius:6px;background:rgba(7,16,26,.82);border:1px solid var(--border);font-size:11px;color:#dff6ff;pointer-events:none;white-space:nowrap}
+.compare-lbl.l{right:12px}
+.compare-lbl.r{left:12px}
+
+/* Modal (Offline Ultra & Industrial Batch) */
+.modal-backdrop{position:fixed;inset:0;background:rgba(4,10,18,.72);backdrop-filter:blur(8px);z-index:30;display:grid;place-items:center;padding:18px}
+.modal{width:min(640px,100%);max-height:88vh;overflow:auto;padding:20px 22px;background:var(--panel-strong);border:1px solid var(--border);border-radius:16px;box-shadow:0 24px 70px rgba(0,0,0,.65)}
+.modal h2{font-size:16px;margin-bottom:4px}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.form-grid .full{grid-column:1/-1}
+.field label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:4px}
+.recipe-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;max-height:110px;overflow:auto;padding:6px;background:rgba(6,13,21,.6);border:1px solid var(--border);border-radius:8px}
+.chip{padding:3px 8px;border-radius:6px;font-size:11.5px;border:1px solid var(--border);color:var(--muted);cursor:pointer;user-select:none}
+.chip.on{background:var(--aqua-dim);border-color:var(--border-hi);color:var(--aqua)}
+.prog-track{height:8px;border-radius:6px;background:rgba(255,255,255,.1);overflow:hidden;margin:10px 0 6px}
+.prog-fill{height:100%;width:0%;background:linear-gradient(90deg,#2dd4bf,#38bdf8);transition:width .25s}
+.batch-thumbs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}
+.batch-thumbs img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;border:1px solid var(--border)}
+
+/* Loading & Notice */
+#loading{position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:radial-gradient(circle at 50% 40%,#13293f,#08111a 72%);z-index:15;font-size:14px;color:#e6f4fc;padding:24px}
+#loading b{font-size:22px;letter-spacing:2px;margin:0 0 10px;color:#fff}
+#notice{position:absolute;top:16px;left:50%;transform:translateX(-50%);padding:8px 14px;font-size:12.5px;max-width:88%;z-index:25;border-color:var(--border-hi)}
 [hidden],.hideControls aside,.hideControls #profile,.hideControls #info,.hideControls .tag{display:none!important}
-#viewToggle[aria-pressed=false]{background:#e5edf3}
-#plotLabel{font-size:11px;color:var(--cool)}#profile.closed #profileBody,aside.closed #params{display:none}#profile.closed{width:226px}aside.closed{width:143px;padding:11px 14px}
-#fold,#pfold{padding:0;min-width:25px;border:none}
-aside{max-height:calc(100% - 38px);overflow:auto;scrollbar-width:thin}
-@media(max-height:675px){aside{padding:12px 15px;top:10px;right:10px}hr{margin:9px 0}.control{margin-top:8px}.extra{display:none}#profile{bottom:12px;left:12px}#info{bottom:8px}}
-@media(max-width:960px){header{padding:0 13px}.brand small{display:none}.brand{gap:6px}.brand b{font-size:16px}nav button{padding:0 10px}.buttons button{padding:0 6px}.save span,.tag .extra,#info .extra{display:none}}
-@media(max-width:740px){header{height:99px;display:flex;flex-wrap:wrap;padding:7px 12px;gap:4px}.brand svg{width:31px}.buttons{margin-left:auto}nav{width:100%;order:4}nav button{flex:1;font-size:12px;padding:0 6px;min-height:29px}main{height:calc(100% - 99px)}#profile{bottom:12px;left:12px;width:calc(100% - 24px);padding:11px 12px}aside{z-index:3;top:12px;right:12px;max-height:calc(100% - 24px);overflow:auto}.tag{top:12px;left:12px}#info,.tag .mobileHide{display:none}#plot{height:72px}.buttons .save{padding:0 10px}}
+
+@media(max-height:675px){aside#panel{padding:11px 14px;top:10px;right:10px}hr{margin:8px 0}.control{margin-top:6px}.extra{display:none}#profile{bottom:10px;left:10px}#info{bottom:8px}}
+@media(max-width:960px){header{padding:0 10px}.brand small{display:none}.brand b{font-size:14px}nav button{padding:0 8px}.save span,.tag .extra,#info .extra{display:none}}
+@media(max-width:740px){header{height:92px;flex-wrap:wrap;padding:6px 10px;gap:4px}.brand svg{width:28px}.buttons{margin-left:auto}nav{width:100%;order:4}nav button{flex:1;font-size:11.5px;padding:0 4px;min-height:26px}main{height:calc(100% - 92px)}#profile{bottom:10px;left:10px;width:calc(100% - 20px);padding:10px 12px}aside#panel{top:10px;right:10px;max-height:calc(100% - 20px)}aside#studioPanel{left:10px;top:50px;width:calc(100% - 20px);max-height:55vh}.tag{top:10px;left:10px}#info,.tag .mobileHide{display:none}#plot{height:68px}.form-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
 <header>
-<div class="brand"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="10" fill="#124359" stroke="none"/><path d="M6 27q6-7 13-4t14-5M7 20q5-7 13-4t12-4" stroke="#95f1db" stroke-width="2.5"/><path d="M10 32q4-4 10-3t10-3" stroke="#fff" stroke-width="2.3"/></svg><div><b id="brandTitle">积云云街</b><small>PHYCLOUD v8.1 / 3D</small></div></div>
-<nav aria-label="观察方位">
-<button data-cam="oblique" aria-pressed="true">斜视</button><button data-cam="top">俯视</button><button data-cam="near">近看</button><button data-cam="along">沿风看</button><button data-cam="side">横风看</button><button data-cam="base">云底</button>
-</nav>
-<div class="buttons">
-<button id="reset" title="重置场景 (R)" aria-label="重置场景"><svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg></button>
-<button id="viewToggle" aria-pressed="true" title="隐藏 / 显示面板 (H)" aria-label="面板显示"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button>
-<button id="full" title="全屏 (F)" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5M3 15v5h6m6 0h6v-5"/></svg></button>
-<button id="exportView" title="下载相机 JSON，供离线高保真出图">出图</button>
-<button id="save" class="save" title="保存当前预览 PNG"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>保存视图</span></button>
-</div>
+  <div class="brand">
+    <svg viewBox="0 0 40 40"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#133d57"/><stop offset="1" stop-color="#091f30"/></linearGradient></defs><rect width="40" height="40" rx="10" fill="url(#lg)" stroke="rgba(76,224,199,.45)" stroke-width="1.2"/><path d="M7 26q6-7 13-4t13-5M8 19q5-6 12-3.5t12-4" stroke="#4ce0c7" stroke-width="2.4"/><path d="M11 31q4-3.5 9.5-2.5t9.5-3" stroke="#e8f7ff" stroke-width="2.1"/></svg>
+    <div><b id="brandTitle">积云云街</b><small id="brandSub">PHYCLOUD v9.0 STUDIO</small></div>
+  </div>
+  <nav aria-label="观察方位">
+    <button data-cam="oblique" aria-pressed="true">斜视</button>
+    <button data-cam="top">俯视</button>
+    <button data-cam="near">近看</button>
+    <button data-cam="along">沿风看</button>
+    <button data-cam="side">横风看</button>
+    <button data-cam="base">云底</button>
+  </nav>
+  <div class="buttons">
+    <button id="uploadBtn" class="ghost" title="上传遥感底图（也可直接拖拽图片到画布）"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m14-7-5-5-5 5m5-5v12"/></svg><span>底图</span></button>
+    <input id="groundFile" type="file" accept="image/*" hidden>
+    <button id="compareBtn" class="ghost" aria-pressed="false" title="开启原图/合成左右卷帘对比"><svg viewBox="0 0 24 24"><path d="M12 3v18M4 7h4v10H4zm12 0h4v10h-4z"/></svg><span>对比</span></button>
+    <button id="batchBtn" class="ghost" hidden title="打开工业批量数据集生产面板"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>工业批量</span></button>
+    <button id="ultraBtn" class="ghost" hidden title="离线无损 float32 多阶散射高保真合成"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8l-6.2 4.5 2.4-7.4L2 9.4h7.6z"/></svg><span>离线超清</span></button>
+    <button id="reset" class="iconBtn" title="重置场景 (R)" aria-label="重置场景"><svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg></button>
+    <button id="viewToggle" class="iconBtn" aria-pressed="true" title="隐藏 / 显示面板 (H)" aria-label="面板显示"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button>
+    <button id="full" class="iconBtn" title="全屏 (F)" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5M3 15v5h6m6 0h6v-5"/></svg></button>
+    <button id="exportView" class="ghost" title="下载相机 JSON，供离线高保真出图">相机JSON</button>
+    <button id="save" class="save" title="保存当前预览 PNG"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>保存视图</span></button>
+  </div>
 </header>
+
 <main>
-<canvas id="sky" aria-label="三维云雾体渲染，拖动旋转，滚轮缩放"></canvas>
-<div class="tag"><span class="dot"></span><span>三维消光场</span><span class="sep mobileHide"></span><span class="mono mobileHide" id="gridTag">768 × 576 × 64</span><span class="extra" id="dxTag">·　16 m 网格</span></div>
-<aside id="panel" class="glass">
-<div class="hflex"><h2>场景控制</h2><button id="fold" aria-label="展开或收起面板">−</button></div>
-<div id="params">
-<hr>
-<div class="eyebrow">体积光照</div>
-<label class="control"><span class="hflex">太阳高度角 <output id="elevOut"></output></span><input id="elev" type="range" min="10" max="85" value="38"></label>
-<label class="control"><span class="hflex">太阳方位角 <output id="azOut"></output></span><input id="az" type="range" min="0" max="360" value="335"></label>
-<label class="control"><span class="hflex">消光倍率 <output id="gainOut"></output></span><input id="gain" type="range" min="0" max="230" value="100"></label>
-<label class="control"><span class="hflex">垂直比例 <output id="vscaleOut"></output></span><input id="vscale" type="range" min="100" max="500" step="25" value="100"></label>
-<hr>
-<label class="toggle">地表云影<input type="checkbox" id="shadow" checked></label>
-<label class="toggle" title="仅当嵌入遥感底图时可用">遥感底图<input type="checkbox" id="groundToggle" disabled></label>
-<label class="toggle" title="渲染时添加亚网格细节，剖切与伪彩色自动关闭">云缘微结构<input type="checkbox" id="detail" checked></label>
-<label class="toggle">公里网格<input type="checkbox" id="grid"></label>
-<label class="toggle">消光伪彩色<input type="checkbox" id="heat"></label>
-<hr>
-<div class="eyebrow">模拟设置</div>
-<div class="stat hflex">水平范围 <span class="mono" id="statDomain">12.29 × 9.22 km</span></div>
-<div class="stat hflex">垂直范围 <span class="mono" id="statVert">480 – 1,120 m</span></div>
-<div class="stat hflex">背景风速 <span class="mono" id="statWind">8 m/s</span></div>
-<div class="stat hflex">横向主波长 <span class="mono" id="pitch"></span></div>
-<p class="mini extra">PhyCloud v8.1 三维物理湿过程体场</p>
-</div></aside>
-<section class="glass" id="profile"><div class="hflex"><h3>横风剖面　<span id="plotLabel"></span></h3><div class="buttons"><button id="slice" aria-pressed="false">剖开云层</button><button id="pfold" aria-label="收起或展开剖面">−</button></div></div>
-<div id="profileBody"><canvas id="plot"></canvas><div class="hflex"><span class="mini">沿风位置</span><output id="posOut"></output></div><input id="pos" type="range" min="0" max="767" step="1" value="385" aria-label="剖面沿风位置"><div id="tip" hidden></div></div>
-</section>
-<div id="info"><div class="mono" id="camera"></div><div class="extra">拖动旋转　滚轮缩放　右键平移　双击聚焦</div></div>
-<div id="loading"><b id="loadTitle">PhyCloud 3D</b><span id="progress">正在载入三维消光场…</span></div>
-<div id="notice" class="glass" hidden></div>
+  <canvas id="sky" aria-label="三维云雾体渲染，拖动旋转，滚轮缩放"></canvas>
+
+  <div id="compareBar" hidden>
+    <div id="compareHandle">⇄</div>
+    <div class="compare-lbl l">原始底图</div>
+    <div class="compare-lbl r">物理合成</div>
+  </div>
+
+  <div class="tag">
+    <span class="dot"></span>
+    <span id="modeTag">三维消光场</span>
+    <span class="sep mobileHide"></span>
+    <span class="mono mobileHide" id="gridTag">768 × 576 × 64</span>
+    <span class="extra" id="dxTag">· 16 m 网格</span>
+    <span id="thinBadge" class="badge-thin" hidden>双通道薄雾分离</span>
+  </div>
+
+  <!-- Left Studio Generator Drawer (auto-shown in Studio mode) -->
+  <aside id="studioPanel" class="glass" hidden>
+    <div class="hflex"><h2>云雾生成与调参</h2><button id="sfold" aria-label="展开或收起生成面板">−</button></div>
+    <div id="studioBody">
+      <hr>
+      <div class="hw-pill"><span class="hw-dot"></span><span id="hwText">正在探测硬件…</span></div>
+      <div class="eyebrow">云型 / 混合配方</div>
+      <select id="cloudSelect"></select>
+      <label class="control"><span>自定义 '+' 多层组合（可选）</span><input id="customRecipe" type="text" placeholder="如 uniform_mist=0.7+cumulus+cirrus=0.5"></label>
+
+      <label class="control"><span class="hflex">云量强度 <output id="amtOut">0.50</output></span><input id="amtSlider" type="range" min="10" max="92" value="50"></label>
+
+      <div class="control">
+        <div class="hflex"><span>随机种子</span><span class="mini" id="genTime"></span></div>
+        <div class="seed-row">
+          <input id="seedInput" type="number" value="2035" step="1">
+          <button id="rerollBtn" title="随机换一个种子并立即生成">换种子</button>
+        </div>
+      </div>
+
+      <hr>
+      <div class="eyebrow">性能档位（自适应硬件）</div>
+      <div class="tier-grid" id="tierGrid">
+        <button class="tier-btn active" data-tier="preview"><b>极速预览</b><small>256×192×32</small></button>
+        <button class="tier-btn" data-tier="balanced"><b>标准交互</b><small>512×384×48</small></button>
+        <button class="tier-btn" data-tier="high"><b>高精度实时</b><small>768×576×64</small></button>
+        <button class="tier-btn" data-tier="offline_ultra"><b>离线高性能</b><small>float32+3阶</small></button>
+      </div>
+
+      <div class="control" style="margin-top:10px">
+        <div class="hflex"><span>遥感底图</span><span class="mini" id="groundName">默认海洋</span></div>
+        <select id="groundSelect" style="margin-top:4px"><option value="">无底图（程序海面）</option></select>
+      </div>
+
+      <div class="btn-row">
+        <button id="genBtn" class="btn-primary">生成预览</button>
+        <button id="exportHtmlBtn" title="将当前体场与底图打包为可离线分享的单页 HTML">导出离线页</button>
+      </div>
+
+      <hr>
+      <div class="hflex"><span class="eyebrow" style="margin:0">种子历史（点击切换）</span><span class="mini" id="histCount">0 条</span></div>
+      <div class="filmstrip" id="filmstrip"></div>
+    </div>
+  </aside>
+
+  <!-- Right Viewport & Lighting Inspector -->
+  <aside id="panel" class="glass">
+    <div class="hflex"><h2>光照与观察</h2><button id="fold" aria-label="展开或收起面板">−</button></div>
+    <div id="params">
+      <hr>
+      <div class="eyebrow">体积光照</div>
+      <label class="control"><span class="hflex">太阳高度角 <output id="elevOut"></output></span><input id="elev" type="range" min="10" max="85" value="38"></label>
+      <label class="control"><span class="hflex">太阳方位角 <output id="azOut"></output></span><input id="az" type="range" min="0" max="360" value="335"></label>
+      <label class="control"><span class="hflex">消光倍率 <output id="gainOut"></output></span><input id="gain" type="range" min="0" max="230" value="100"></label>
+      <label class="control"><span class="hflex">垂直比例 <output id="vscaleOut"></output></span><input id="vscale" type="range" min="100" max="500" step="25" value="100"></label>
+      <label class="control"><span class="hflex">渲染精度 <output id="qualOut">标准</output></span><input id="qual" type="range" min="1" max="3" step="1" value="2"></label>
+      <hr>
+      <label class="toggle">地表云影<input type="checkbox" id="shadow" checked></label>
+      <label class="toggle" title="仅当加载遥感底图时可用">遥感底图<input type="checkbox" id="groundToggle" disabled></label>
+      <label class="toggle" title="渲染时添加亚网格细节，剖切与伪彩色自动关闭">云缘微结构<input type="checkbox" id="detail" checked></label>
+      <label class="toggle">公里网格<input type="checkbox" id="grid"></label>
+      <label class="toggle">消光伪彩色<input type="checkbox" id="heat"></label>
+      <hr>
+      <div class="eyebrow">物理统计</div>
+      <div class="stat hflex">水平范围 <span class="mono" id="statDomain">12.29 × 9.22 km</span></div>
+      <div class="stat hflex">垂直范围 <span class="mono" id="statVert">480 – 1,120 m</span></div>
+      <div class="stat hflex">覆盖率 / τ <span class="mono" id="statCov">—</span></div>
+      <div class="stat hflex">背景风速 <span class="mono" id="statWind">8 m/s</span></div>
+      <div class="stat hflex">横向主波长 <span class="mono" id="pitch"></span></div>
+      <p class="mini extra" style="margin-top:6px">PhyCloud v9.0 物理湿过程与双通道薄雾引擎</p>
+    </div>
+  </aside>
+
+  <section class="glass" id="profile">
+    <div class="hflex"><h3>横风剖面 <span id="plotLabel"></span></h3><div class="buttons"><button id="slice" aria-pressed="false">剖开云层</button><button id="pfold" aria-label="收起或展开剖面">−</button></div></div>
+    <div id="profileBody">
+      <canvas id="plot"></canvas>
+      <div class="hflex"><span class="mini">沿风位置</span><output id="posOut"></output></div>
+      <input id="pos" type="range" min="0" max="767" step="1" value="385" aria-label="剖面沿风位置">
+      <div id="tip" hidden></div>
+    </div>
+  </section>
+
+  <div id="info">
+    <div class="mono" id="camera"></div>
+    <div class="extra">拖动旋转 · 滚轮缩放 · 右键平移 · 双击聚焦 · 拖入图片换底图</div>
+  </div>
+
+  <div id="loading"><b id="loadTitle">PhyCloud 3D</b><span id="progress">正在载入三维消光场…</span></div>
+  <div id="notice" class="glass" hidden></div>
 </main>
+
+<!-- Offline Ultra Render Modal -->
+<div id="ultraModal" class="modal-backdrop" hidden>
+  <div class="modal">
+    <div class="hflex"><h2>离线高性能合成（float32 多阶散射）</h2><button id="closeUltra">✕</button></div>
+    <p class="mini" style="margin-top:4px">使用未量化 float32 体场与 3 阶 Henyey-Greenstein 多次散射直接渲染当前相机视角与遥感底图，适合论文出图与高精展示。</p>
+    <div class="form-grid">
+      <div class="field"><label>输出分辨率</label>
+        <select id="ultraRes">
+          <option value="1280x720">HD (1280 × 720)</option>
+          <option value="1920x1080" selected>Full HD (1920 × 1080)</option>
+          <option value="2560x1440">2K QHD (2560 × 1440)</option>
+          <option value="3840x2160">4K UHD (3840 × 2160)</option>
+        </select>
+      </div>
+      <div class="field"><label>散射阶数</label>
+        <select id="ultraOrders">
+          <option value="1">1 阶（快速）</option>
+          <option value="2">2 阶（均衡）</option>
+          <option value="3" selected>3 阶（最高真实度）</option>
+        </select>
+      </div>
+    </div>
+    <div class="btn-row" style="margin-top:16px">
+      <button id="runUltraBtn" class="btn-primary">开始离线高保真合成并下载 PNG</button>
+    </div>
+  </div>
+</div>
+
+<!-- Industrial Batch Production Modal -->
+<div id="batchModal" class="modal-backdrop" hidden>
+  <div class="modal">
+    <div class="hflex"><h2>工业批量数据集生产</h2><button id="closeBatch">✕</button></div>
+    <p class="mini" style="margin-top:4px">面向去云训练与大规模测试集：支持断点续传、多配方轮换、确定性种子派生与物理标签同步输出。</p>
+    <div class="form-grid">
+      <div class="field"><label>生产管线</label>
+        <select id="batchMode">
+          <option value="2d_nadir">2D 遥感正俯视退化 + 标签（cloudsim_v5，支持 8K 分块）</option>
+          <option value="3d_volume">3D 体场 + 直射标签 + 超清图（street3d）</option>
+        </select>
+      </div>
+      <div class="field"><label>硬件性能档位</label>
+        <select id="batchTier">
+          <option value="preview">极速（低网格）</option>
+          <option value="balanced" selected>标准（推荐）</option>
+          <option value="high">高精度（独显）</option>
+          <option value="offline_ultra">离线超清（工作站）</option>
+        </select>
+      </div>
+      <div class="field"><label>输入底图目录（相对仓库或绝对路径）</label><input id="batchInDir" type="text" value="examples/clear"></div>
+      <div class="field"><label>输出数据集目录</label><input id="batchOutDir" type="text" value="output/studio_batch"></div>
+      <div class="field"><label>每张底图生成变体数</label><input id="batchVariants" type="number" value="2" min="1" max="20"></div>
+      <div class="field"><label>起始种子</label><input id="batchSeed" type="number" value="2035"></div>
+      <div class="field"><label>最小云量</label><input id="batchAmtMin" type="number" value="0.35" step="0.05" min="0.05" max="0.95"></div>
+      <div class="field"><label>最大云量</label><input id="batchAmtMax" type="number" value="0.72" step="0.05" min="0.05" max="0.98"></div>
+      <div class="field full"><label>选择配方（点击勾选，多配方自动轮换）</label><div class="recipe-chips" id="batchRecipes"></div></div>
+      <div class="field"><label>监督标签输出</label>
+        <select id="batchLabels">
+          <option value="train" selected>训练标签 (tau, t_up, t_down, opacity, shadow)</option>
+          <option value="full">完整标签 (含各层分量)</option>
+          <option value="none">仅图像（最快）</option>
+        </select>
+      </div>
+      <div class="field"><label class="toggle" style="margin-top:20px">跳过已生成样本（断点续传）<input type="checkbox" id="batchResume" checked></label></div>
+    </div>
+    <div class="btn-row" style="margin-top:14px">
+      <button id="startBatchBtn" class="btn-primary">启动批量生产</button>
+      <button id="cancelBatchBtn" hidden style="color:var(--danger);border-color:rgba(248,113,113,.35)">停止任务</button>
+    </div>
+    <div id="batchStatusBox" hidden style="margin-top:14px">
+      <div class="hflex"><span id="batchStatText" class="mini">准备中…</span><span id="batchCountText" class="mono">0 / 0</span></div>
+      <div class="prog-track"><div class="prog-fill" id="batchProg"></div></div>
+      <div class="mini" id="batchCurrent"></div>
+      <div class="batch-thumbs" id="batchThumbs"></div>
+    </div>
+  </div>
+</div>
+
 <script id="data" type="application/octet-stream">__FIELD_DATA__</script>
+<script id="thinData" type="application/octet-stream">__THIN_DATA__</script>
 <script id="groundData" type="application/octet-stream">__GROUND_DATA__</script>
 <script id="fragment" type="x-shader/x-fragment">__FRAG__</script>
 <script>const scene=__SCENE_JSON__;
